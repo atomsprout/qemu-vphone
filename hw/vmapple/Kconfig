@@ -50,6 +50,8 @@ config VRESEARCH101
     select PVPANIC_MMIO
     select UNIMP
     select USB_XHCI_PCI
+    select VIRTIO_PCI
+    select VIRTIO_SND
     select VMAPPLE_AES
     select VMAPPLE_BDIF
     select VMAPPLE_CFG

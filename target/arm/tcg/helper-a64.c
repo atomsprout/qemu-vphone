@@ -809,7 +809,12 @@ illegal_return:
 void HELPER(gexit)(CPUARMState *env)
 {
     /* Debug: VR_GXF_CALLS=1 logs what each GEXIT returns (x0, x1) */
-    if (getenv("VR_GXF_CALLS") && env_cpu(env)->cpu_index == 0) {
+    /* Looked up once: getenv takes a process-wide lock on Windows. */
+    static int gxf_calls = -1;
+    if (unlikely(gxf_calls < 0)) {
+        gxf_calls = getenv("VR_GXF_CALLS") != NULL;
+    }
+    if (gxf_calls && env_cpu(env)->cpu_index == 0) {
         static unsigned n;
         if (n++ < 40) {
             fprintf(stderr, "GXF-CALL exit x0=0x%" PRIx64 " x1=0x%" PRIx64

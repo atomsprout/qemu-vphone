@@ -2725,8 +2725,10 @@ static void vphone_asid_trace(CPUARMState *env, uint64_t value)
  * global totals. Work of every thread of the process, on any vCPU, kernel
  * work on its behalf included, is counted; other processes are not.
  */
+#ifdef __linux__
 #include <linux/perf_event.h>
 #include <sys/syscall.h>
+#endif
 
 static int vphone_mark_tracked = -1;    /* ASID, or -1 */
 static uint32_t vphone_mark_gen;
@@ -2756,6 +2758,16 @@ bool vphone_mark_on(void)
     return on;
 }
 
+#ifndef __linux__
+/* No perf_event_open off Linux: instruction and cycle counts read as 0, CPU time still works. */
+#define PERF_COUNT_HW_INSTRUCTIONS 0
+#define PERF_COUNT_HW_CPU_CYCLES 0
+static int vphone_mark_open(uint64_t pmu, uint64_t config, int group)
+{
+    errno = ENOSYS;
+    return -1;
+}
+#else
 static int vphone_mark_open(uint64_t pmu, uint64_t config, int group)
 {
     struct perf_event_attr a = {
@@ -2768,6 +2780,7 @@ static int vphone_mark_open(uint64_t pmu, uint64_t config, int group)
     };
     return syscall(SYS_perf_event_open, &a, 0, -1, group, 0);
 }
+#endif
 
 static void vphone_mark_read(uint64_t v[3])
 {
@@ -9111,7 +9124,12 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
     case EXCP_GENTER:
         addr = env->gxf.gxf_enter_el[new_el];
         genter = true;
-        if (getenv("VR_GXF_CALLS") && cs->cpu_index == 0) {
+        /* Looked up once: getenv takes a process-wide lock on Windows. */
+        static int gxf_calls = -1;
+        if (unlikely(gxf_calls < 0)) {
+            gxf_calls = getenv("VR_GXF_CALLS") != NULL;
+        }
+        if (gxf_calls && cs->cpu_index == 0) {
             static unsigned n;
             if (n++ < 40) {
                 fprintf(stderr, "GXF-CALL enter pc=0x%" PRIx64 " x16=0x%"

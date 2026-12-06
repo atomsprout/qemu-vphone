@@ -45,6 +45,14 @@ struct RAMBlock {
     Error *cpr_blocker;
     int fd;
     uint64_t fd_offset;
+#ifdef _WIN32
+    /*
+     * Shared RAM's section (RAM_SHARED): @host is a view of the whole
+     * section, which the paging file backs, so another mapping of it shares
+     * the block's pages. NULL for RAM that is not such a view.
+     */
+    HANDLE section;
+#endif
     int guest_memfd;
     RamBlockAttributes *attributes;
     size_t page_size;

@@ -30,6 +30,7 @@
 #include "qemu/log.h"
 #include "qemu/units.h"
 #include "qapi/qapi-types-virtio.h"
+#include "audio/audio.h"
 #include "hw/boards.h"
 #include "hw/irq.h"
 #include "hw/loader.h"
@@ -85,6 +86,8 @@ struct VResearchMachineState {
     char *gfx_modes;
     char *sep_rom;
     char *serial;
+    bool sound;
+    char *audiodev;
 
     /* SEP coprocessor: its own core and address space */
     ARMCPU *sep_cpu;
@@ -506,6 +509,25 @@ static void define_impdef_sink(ARMCPU *cpu)
 static VResearchMachineState *vr_kvm_machine;
 static bool vr_kvm_patched_sptm, vr_kvm_patched_txm, vr_kvm_patched_kernel;
 static bool vr_kvm_managed;
+
+#ifdef _WIN32
+/* mingw has no memmem */
+static void *vr_memmem(const void *h, size_t hl, const void *n, size_t nl)
+{
+    const uint8_t *p = h;
+
+    if (nl == 0) {
+        return (void *)h;
+    }
+    for (; hl >= nl; p++, hl--) {
+        if (*p == *(const uint8_t *)n && !memcmp(p, n, nl)) {
+            return (void *)p;
+        }
+    }
+    return NULL;
+}
+#define memmem vr_memmem
+#endif
 
 static bool vr_kvm_image_has(const uint8_t *img, size_t len, const char *s)
 {
@@ -1118,6 +1140,34 @@ static void vresearch_firmware_init(VResearchMachineState *vms,
                                 &vms->scratch_mr);
 }
 
+static void create_sound(VResearchMachineState *vms)
+{
+    DeviceState *dev;
+    Error *err = NULL;
+
+    if (!vms->sound || (!defaults_enabled() && !vms->audiodev)) {
+        return;
+    }
+
+    /* An explicit -audiodev suppresses QEMU's implicit backend list. */
+    if (!vms->audiodev && !audio_get_default_audio_state(&err)) {
+        warn_report_err(err);
+        return;
+    }
+
+    /* AppleVirtIOSound matches standard virtio ID 0x19 (modern PCI 1af4:1059).
+     * One output stream avoids opening a host microphone for playback.
+     */
+    dev = qdev_new("virtio-sound-pci");
+    qdev_prop_set_uint32(dev, "streams", 1);
+    qdev_prop_set_uint32(dev, "jacks", 0);
+    qdev_prop_set_uint32(dev, "chmaps", 0);
+    if (vms->audiodev) {
+        qdev_prop_set_string(dev, "audiodev", vms->audiodev);
+    }
+    qdev_realize_and_unref(dev, BUS(vms->bus), &error_fatal);
+}
+
 static void create_pcie(VResearchMachineState *vms)
 {
     hwaddr base_mmio = vms->memmap[VR_PCIE_MMIO].base;
@@ -1166,6 +1216,11 @@ static void create_pcie(VResearchMachineState *vms)
     dev = qdev_new(TYPE_VMAPPLE_VUSB_PCI);
     object_property_set_link(OBJECT(dev), "vusb", OBJECT(vms->vusb),
                              &error_fatal);
+    qdev_realize_and_unref(dev, BUS(vms->bus), &error_fatal);
+
+    /* The battery iOS shows in the status bar; see power-source.c. */
+    dev = qdev_new(TYPE_VMAPPLE_POWER_SOURCE_PCI);
+    object_property_add_child(OBJECT(vms), "battery", OBJECT(dev));
     qdev_realize_and_unref(dev, BUS(vms->bus), &error_fatal);
 
     while ((dev = qemu_create_nic_device("virtio-net-pci", true, NULL))) {
@@ -1350,6 +1405,7 @@ static void mach_vresearch_init(MachineState *machine)
     create_pcie(vms);
     create_root_virtio_blk(vms);
     create_aux_virtio_blk(vms);
+    create_sound(vms);
     create_gpio_devices(vms, sysmem);
 
     vresearch_firmware_init(vms, sysmem);
@@ -1423,6 +1479,29 @@ static GlobalProperty vresearch_compat_defaults[] = {
     /* Same XHCI interrupter workaround as vmapple (no MSI(-X) support) */
     { TYPE_XHCI_PCI, "conditional-intr-mapping", "on" },
 };
+
+static bool vresearch_get_sound(Object *obj, Error **errp)
+{
+    return VRESEARCH_MACHINE(obj)->sound;
+}
+
+static void vresearch_set_sound(Object *obj, bool value, Error **errp)
+{
+    VRESEARCH_MACHINE(obj)->sound = value;
+}
+
+static char *vresearch_get_audiodev(Object *obj, Error **errp)
+{
+    return g_strdup(VRESEARCH_MACHINE(obj)->audiodev);
+}
+
+static void vresearch_set_audiodev(Object *obj, const char *value, Error **errp)
+{
+    VResearchMachineState *vms = VRESEARCH_MACHINE(obj);
+
+    g_free(vms->audiodev);
+    vms->audiodev = *value ? g_strdup(value) : NULL;
+}
 
 static char *vresearch_get_gfx_device(Object *obj, Error **errp)
 {
@@ -1536,6 +1615,14 @@ static void vresearch_machine_class_init(ObjectClass *oc, const void *data)
     compat_props_add(mc->compat_props, vresearch_compat_defaults,
                      G_N_ELEMENTS(vresearch_compat_defaults));
 
+    object_class_property_add_bool(oc, "sound", vresearch_get_sound,
+                                   vresearch_set_sound);
+    object_class_property_set_description(oc, "sound",
+        "Create a virtio sound output device (default on; off disables audio)");
+    object_class_property_add_str(oc, "audiodev", vresearch_get_audiodev,
+                                  vresearch_set_audiodev);
+    object_class_property_set_description(oc, "audiodev",
+        "Audio backend ID from -audiodev (default: automatic host backend)");
     object_class_property_add_str(oc, "gfx-device", vresearch_get_gfx_device,
                                   vresearch_set_gfx_device);
     object_class_property_set_description(oc, "gfx-device",
@@ -1560,6 +1647,7 @@ static void vresearch_instance_init(Object *obj)
 
     vms->irqmap = irqmap;
     vms->gfx_device = g_strdup("none");
+    vms->sound = true;
 
     object_property_add_uint64_ptr(obj, "ecid", &vms->ecid,
                                    OBJ_PROP_FLAG_READWRITE);

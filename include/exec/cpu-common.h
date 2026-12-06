@@ -97,6 +97,9 @@ void qemu_ram_set_migratable(RAMBlock *rb);
 void qemu_ram_unset_migratable(RAMBlock *rb);
 bool qemu_ram_is_named_file(const RAMBlock *rb);
 int qemu_ram_get_fd(const RAMBlock *rb);
+#ifdef _WIN32
+HANDLE qemu_ram_get_section(const RAMBlock *rb);
+#endif
 
 size_t qemu_ram_pagesize(const RAMBlock *block);
 size_t qemu_ram_pagesize_largest(void);

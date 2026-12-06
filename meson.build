@@ -733,7 +733,7 @@ endif
 # The paravirtualized GPU device (apple-gfx) runs on libreims_vgpu, a
 # replacement for ParavirtualizedGraphics.framework, found through pkg-config
 # (configure with PKG_CONFIG_PATH=<reims-vgpu>/target/dist-*/lib/pkgconfig).
-if host_os in ['darwin', 'linux']
+if host_os in ['darwin', 'linux', 'windows']
   pvg = dependency('reims-vgpu', method: 'pkg-config', static: true,
                    required: get_option('pvg'))
 endif
@@ -3202,7 +3202,7 @@ foreach target : target_dirs
     # takes the guest's page size per device, arm64 guests under TCG on Linux.
     if pvg.found() and (target in accelerator_targets.get('CONFIG_HVF', []) or
                         target in accelerator_targets.get('CONFIG_KVM', []) or
-                        (host_os == 'linux' and target == 'aarch64-softmmu'))
+                        (host_os in ['linux', 'windows'] and target == 'aarch64-softmmu'))
       target_kconfig += 'CONFIG_MAC_PVG=y'
     endif
 

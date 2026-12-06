@@ -28,6 +28,7 @@
 
 #define TYPE_VMAPPLE_VUSB "vresearch-vusb"
 #define TYPE_VMAPPLE_VUSB_PCI "vresearch-vusb-pci"
+#define TYPE_VMAPPLE_POWER_SOURCE_PCI "vresearch-power-source-pci"
 
 /*
  * The USB device-mode link (vusb.c) has two guest-facing transports sharing

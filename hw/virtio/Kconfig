@@ -75,6 +75,11 @@ config VHOST_VSOCK_COMMON
     bool
     depends on VIRTIO
 
+config VIRTIO_VSOCK_USER
+    bool
+    default y if VIRTIO_PCI
+    depends on VIRTIO_PCI
+
 config VHOST_VSOCK
     bool
     default y

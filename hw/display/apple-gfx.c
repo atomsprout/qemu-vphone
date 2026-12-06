@@ -615,6 +615,21 @@ static RvgMemoryRangeFile apple_gfx_memory_range_file(const MemoryRegion *mr,
 {
     RAMBlock *rb = mr->ram_block;
     RvgMemoryRangeFile file = { .fd = -1 };
+#ifdef _WIN32
+    /*
+     * vphone-windows: shared RAM is a view of a pagefile-backed section
+     * (qemu_win32_ram_alloc). The library takes the section's handle in the
+     * fd field (kernel handles have 32 significant bits), duplicates it and
+     * maps its own views.
+     */
+    HANDLE section = qemu_ram_get_section(rb);
+
+    if (section && qemu_ram_is_shared(rb)) {
+        file.fd = (int32_t)(intptr_t)section;
+        file.offset = qemu_ram_block_host_offset(rb, host);
+    }
+    return file;
+#else
     int fd = memory_region_get_fd(mr);
 
     if (fd >= 0 && qemu_ram_is_shared(rb) &&
@@ -624,6 +639,7 @@ static RvgMemoryRangeFile apple_gfx_memory_range_file(const MemoryRegion *mr,
                       qemu_ram_get_fd_offset(rb);
     }
     return file;
+#endif
 }
 
 static bool apple_gfx_add_memory_range(Int128 start, Int128 len,
@@ -687,7 +703,7 @@ static bool apple_gfx_memory_files(GArray *ranges, GArray *files,
 
     for (i = 0; i < files->len; i++) {
         if (g_array_index(files, RvgMemoryRangeFile, i).fd < 0) {
-#ifdef CONFIG_LINUX
+#if defined(CONFIG_LINUX) || defined(_WIN32)
             error_setg(errp, "apple-gfx: guest RAM at 0x%" PRIx64 " is not a "
                        "shared file mapping in pages of the host's size",
                        g_array_index(ranges, RvgMemoryRange,

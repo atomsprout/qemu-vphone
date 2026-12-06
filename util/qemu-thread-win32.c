@@ -17,25 +17,31 @@
 #include "qemu-thread-common.h"
 #include <process.h>
 
-static bool name_threads;
+static bool name_threads = true;
 
 typedef HRESULT (WINAPI *pSetThreadDescription) (HANDLE hThread,
                                                  PCWSTR lpThreadDescription);
 static pSetThreadDescription SetThreadDescriptionFunc;
-static HMODULE kernel32_module;
 
 static bool load_set_thread_description(void)
 {
     static gsize _init_once = 0;
 
     if (g_once_init_enter(&_init_once)) {
-        kernel32_module = LoadLibrary("kernel32.dll");
-        if (kernel32_module) {
+        HMODULE module = GetModuleHandleW(L"kernel32.dll");
+
+        if (module) {
             SetThreadDescriptionFunc =
-                (pSetThreadDescription)GetProcAddress(kernel32_module,
+                (pSetThreadDescription)GetProcAddress(module,
                                                       "SetThreadDescription");
-            if (!SetThreadDescriptionFunc) {
-                FreeLibrary(kernel32_module);
+        }
+        /* Windows 10 1607 exposes this only through KernelBase. */
+        if (!SetThreadDescriptionFunc) {
+            module = GetModuleHandleW(L"KernelBase.dll");
+            if (module) {
+                SetThreadDescriptionFunc =
+                    (pSetThreadDescription)GetProcAddress(module,
+                                                        "SetThreadDescription");
             }
         }
         g_once_init_leave(&_init_once, 1);
@@ -241,6 +247,7 @@ struct QemuThreadData {
     void             *arg;
     short             mode;
     NotifierList      exit;
+    char             *name; /* Freed in win32_start_routine. */
 
     /* Only used for joinable threads. */
     bool              exited;
@@ -276,12 +283,22 @@ void qemu_thread_atexit_remove(Notifier *notifier)
     notifier_remove(notifier);
 }
 
+static bool set_thread_description(HANDLE h, const char *name);
+
 static unsigned __stdcall win32_start_routine(void *arg)
 {
     QemuThreadData *data = (QemuThreadData *) arg;
     void *(*start_routine)(void *) = data->start_routine;
     void *thread_arg = data->arg;
 
+    if (data->name) {
+        if (load_set_thread_description() &&
+            !set_thread_description(GetCurrentThread(), data->name)) {
+            fprintf(stderr, "qemu: failed to set thread description: %s\n",
+                    data->name);
+        }
+        g_clear_pointer(&data->name, g_free);
+    }
     qemu_thread_data = data;
     qemu_thread_exit(start_routine(thread_arg));
     abort();
@@ -362,6 +379,7 @@ void qemu_thread_create(QemuThread *thread, const char *name,
     data->start_routine = start_routine;
     data->arg = arg;
     data->mode = mode;
+    data->name = name_threads ? g_strdup(name) : NULL;
     data->exited = false;
     notifier_list_init(&data->exit);
 
@@ -373,9 +391,6 @@ void qemu_thread_create(QemuThread *thread, const char *name,
                                       data, 0, &thread->tid);
     if (!hThread) {
         error_exit(GetLastError(), __func__);
-    }
-    if (name_threads && name && !set_thread_description(hThread, name)) {
-        fprintf(stderr, "qemu: failed to set thread description: %s\n", name);
     }
     CloseHandle(hThread);
 

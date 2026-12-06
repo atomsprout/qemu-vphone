@@ -2509,7 +2509,12 @@ static void t8030_sgx_capture(T8030GfxRegFile *rf, const char *kind,
                                MEMTXATTRS_UNSPECIFIED, buf,
                                chunk) == MEMTX_OK &&
             !buffer_is_zero(buf, chunk) &&
+#ifdef _WIN32
+            (_lseeki64(fd, off, SEEK_SET) < 0 ||
+             write(fd, buf, chunk) != (ssize_t)chunk)) {
+#else
             pwrite(fd, buf, chunk, off) != (ssize_t)chunk) {
+#endif
             break;
         }
     }
