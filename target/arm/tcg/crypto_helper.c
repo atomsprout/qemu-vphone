@@ -15,6 +15,7 @@
 #include "tcg/tcg-gvec-desc.h"
 #include "crypto/aes-round.h"
 #include "crypto/sm4.h"
+#include "host/crypto/sha256.h"
 #include "vec_internal.h"
 
 #define HELPER_H "tcg/helper.h"
@@ -306,6 +307,12 @@ void HELPER(crypto_sha256h)(void *vd, void *vn, void *vm, uint32_t desc)
     union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
     int i;
 
+    if (HAVE_SHA256_ACCEL) {
+        sha256h_accel(vd, vn, vm);
+        clear_tail_16(vd, desc);
+        return;
+    }
+
     for (i = 0; i < 4; i++) {
         uint32_t t = cho(CR_ST_WORD(n, 0), CR_ST_WORD(n, 1), CR_ST_WORD(n, 2))
                      + CR_ST_WORD(n, 3) + S1(CR_ST_WORD(n, 0))
@@ -341,6 +348,12 @@ void HELPER(crypto_sha256h2)(void *vd, void *vn, void *vm, uint32_t desc)
     union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
     int i;
 
+    if (HAVE_SHA256_ACCEL) {
+        sha256h2_accel(vd, vn, vm);
+        clear_tail_16(vd, desc);
+        return;
+    }
+
     for (i = 0; i < 4; i++) {
         uint32_t t = cho(CR_ST_WORD(d, 0), CR_ST_WORD(d, 1), CR_ST_WORD(d, 2))
                      + CR_ST_WORD(d, 3) + S1(CR_ST_WORD(d, 0))
@@ -365,6 +378,12 @@ void HELPER(crypto_sha256su0)(void *vd, void *vm, uint32_t desc)
     union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
     union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
 
+    if (HAVE_SHA256_ACCEL) {
+        sha256su0_accel(vd, vm);
+        clear_tail_16(vd, desc);
+        return;
+    }
+
     CR_ST_WORD(d, 0) += s0(CR_ST_WORD(d, 1));
     CR_ST_WORD(d, 1) += s0(CR_ST_WORD(d, 2));
     CR_ST_WORD(d, 2) += s0(CR_ST_WORD(d, 3));
@@ -384,6 +403,12 @@ void HELPER(crypto_sha256su1)(void *vd, void *vn, void *vm, uint32_t desc)
     union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
     union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
     union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
+
+    if (HAVE_SHA256_ACCEL) {
+        sha256su1_accel(vd, vn, vm);
+        clear_tail_16(vd, desc);
+        return;
+    }
 
     CR_ST_WORD(d, 0) += s1(CR_ST_WORD(m, 2)) + CR_ST_WORD(n, 1);
     CR_ST_WORD(d, 1) += s1(CR_ST_WORD(m, 3)) + CR_ST_WORD(n, 2);
