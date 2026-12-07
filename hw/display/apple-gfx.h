@@ -47,6 +47,7 @@ typedef struct AppleGFXDisplay {
     /* Until then, on QEMU_CLOCK_REALTIME, a listener shows the surface */
     int64_t watched_until_ms;
     bool cursor_show;
+    uint8_t input_touches; /* Slots currently down, BQL protected. */
 } AppleGFXDisplay;
 
 /* Callbacks' work for the BQL, in the order the callbacks came. */

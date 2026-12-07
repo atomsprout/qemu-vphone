@@ -438,8 +438,9 @@ static const USBDesc desc_tablet2 = {
  * usb-touchscreen (vphone-linux): Virtualization.framework's USB touchscreen report descriptor
  * (com.apple.Virtualization.VirtualMachine, macOS 27): a Touch Screen of four Finger
  * collections, each a 6-bit transducer index, In Range and Touch, and X and Y over 0..0x7fff.
- * The tablet's events drive finger 0 (button 1 down is the finger touching); fingers 1-3
- * stay out of range. iOS's gestures (the home swipe among them) follow a finger by its
+ * The tablet's events drive finger 0 (button 1 down is the finger touching); MTT
+ * events drive additional contacts. iOS's gestures (the home swipe among them) follow
+ * a finger by its
  * transducer index, which the earlier single-finger Tip Switch report did not carry.
  */
 #define TOUCH_FINGER \
@@ -1018,19 +1019,13 @@ static int usb_hid_pointer_poll(USBHIDState *us, uint8_t *buf, int len)
     if (!us->touch) {
         return hid_pointer_poll(&us->hid, buf, len);
     }
-    n = hid_pointer_poll(&us->hid, tablet, sizeof(tablet));
-    if (n < 5 || len < TOUCH_REPORT_SIZE) {
+    if (len < TOUCH_REPORT_SIZE) {
         return 0;
     }
-    /* Each finger: index (bits 0-5), In Range (6), Touch (7), then X and Y. */
-    memset(buf, 0, TOUCH_REPORT_SIZE);
-    for (int i = 0; i < TOUCH_FINGERS; i++) {
-        buf[i * 5] = i;
+    n = hid_touchscreen_poll(&us->hid, tablet, buf);
+    if (n < 5) {
+        return 0;
     }
-    if (tablet[0] & 1) {
-        buf[0] |= 0xc0;
-    }
-    memcpy(buf + 1, tablet + 1, 4);
     touch_home_check(us, tablet[0], tablet[3] | (tablet[4] << 8));
     {
         /* VPHONE_TOUCH_TRACE (temporary): each report as the guest takes it, CLOCK_BOOTTIME. */
@@ -1151,6 +1146,9 @@ static void usb_hid_initfn(USBDevice *dev, int kind,
     usb_desc_init(dev);
     us->intr = usb_ep_get(dev, USB_TOKEN_IN, 1);
     hid_init(&us->hid, kind, usb_hid_changed);
+    if (us->touch) {
+        hid_touchscreen_init(&us->hid);
+    }
     if (us->display && us->hid.s) {
         qemu_input_handler_bind(us->hid.s, us->display, us->head, NULL);
     }

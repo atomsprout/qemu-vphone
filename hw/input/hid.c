@@ -126,6 +126,33 @@ static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
     e = &hs->ptr.queue[(hs->head + hs->n) & QUEUE_MASK];
 
     switch (evt->type) {
+    case INPUT_EVENT_KIND_MTT: {
+        InputMultiTouchEvent *mtt = evt->u.mtt.data;
+        int slot = mtt->slot;
+
+        if (slot < 0 || slot >= 4) {
+            break;
+        }
+        if (mtt->type == INPUT_MULTI_TOUCH_TYPE_DATA) {
+            if (mtt->axis == INPUT_AXIS_X) {
+                e->touch_x[slot] = CLAMP(mtt->value, 0, 0x7fff);
+                if (slot == 0) {
+                    e->xdx = e->touch_x[slot];
+                }
+            } else if (mtt->axis == INPUT_AXIS_Y) {
+                e->touch_y[slot] = CLAMP(mtt->value, 0, 0x7fff);
+                if (slot == 0) {
+                    e->ydy = e->touch_y[slot];
+                }
+            }
+        } else if (mtt->type == INPUT_MULTI_TOUCH_TYPE_BEGIN ||
+                   mtt->type == INPUT_MULTI_TOUCH_TYPE_UPDATE) {
+            e->touch_down |= 1 << slot;
+        } else {
+            e->touch_down &= ~(1 << slot);
+        }
+        break;
+    }
     case INPUT_EVENT_KIND_REL:
         move = evt->u.rel.data;
         if (move->axis == INPUT_AXIS_X) {
@@ -176,6 +203,12 @@ static void hid_pointer_sync(DeviceState *dev)
          * Queue full.  We are losing information, but we at least
          * keep track of most recent button state.
          */
+        if (hs->touchscreen) {
+            /* Replace the newest queued sample: never strand a release in the spare slot. */
+            curr = &hs->ptr.queue[(hs->head + hs->n) & QUEUE_MASK];
+            prev = &hs->ptr.queue[(hs->head + hs->n - 1) & QUEUE_MASK];
+            *prev = *curr;
+        }
         return;
     }
 
@@ -190,7 +223,8 @@ static void hid_pointer_sync(DeviceState *dev)
          * motion information only and we can combine the two event
          * into one.
          */
-        if (curr->buttons_state == prev->buttons_state) {
+        if (curr->buttons_state == prev->buttons_state &&
+            curr->touch_down == prev->touch_down) {
             event_compression = true;
         }
     }
@@ -206,6 +240,8 @@ static void hid_pointer_sync(DeviceState *dev)
             prev->xdx = curr->xdx;
             prev->ydy = curr->ydy;
         }
+        memcpy(prev->touch_x, curr->touch_x, sizeof(prev->touch_x));
+        memcpy(prev->touch_y, curr->touch_y, sizeof(prev->touch_y));
         prev->dz += curr->dz;
         curr->dz = 0;
     } else {
@@ -219,6 +255,9 @@ static void hid_pointer_sync(DeviceState *dev)
         }
         next->dz = 0;
         next->buttons_state = curr->buttons_state;
+        next->touch_down = curr->touch_down;
+        memcpy(next->touch_x, curr->touch_x, sizeof(next->touch_x));
+        memcpy(next->touch_y, curr->touch_y, sizeof(next->touch_y));
         /* make current guest visible, notify guest */
         hs->n++;
         hs->event(hs);
@@ -549,6 +588,47 @@ void hid_init(HIDState *hs, int kind, HIDEventFunc event)
     }
 }
 
+/* Only the touchscreen takes MTT; mouse and ordinary tablet routing is unchanged. */
+static const QemuInputHandler hid_touchscreen_handler = {
+    .name = "QEMU USB Touchscreen",
+    .mask = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS | INPUT_EVENT_MASK_MTT,
+    .event = hid_pointer_event,
+    .sync = hid_pointer_sync,
+};
+
+void hid_touchscreen_init(HIDState *hs)
+{
+    qemu_input_handler_unregister(hs->s);
+    hs->touchscreen = true;
+    hs->s = qemu_input_handler_register((DeviceState *)hs,
+                                       &hid_touchscreen_handler);
+}
+
+/* The same queued sample supplies both the legacy tablet and all four contacts. */
+int hid_touchscreen_poll(HIDState *hs, uint8_t *tablet, uint8_t *contacts)
+{
+    unsigned index = (hs->n ? hs->head : hs->head - 1) & QUEUE_MASK;
+    HIDPointerEvent sample = hs->ptr.queue[index];
+    int n = hid_pointer_poll(hs, tablet, 8);
+
+    for (int i = 0; i < 4; i++) {
+        uint16_t x = sample.touch_x[i], y = sample.touch_y[i];
+        bool down = sample.touch_down & (1 << i);
+
+        if (i == 0 && !down) {
+            x = tablet[1] | (tablet[2] << 8);
+            y = tablet[3] | (tablet[4] << 8);
+            down = tablet[0] & 1;
+        }
+        contacts[i * 5] = i | (down ? 0xc0 : 0);
+        contacts[i * 5 + 1] = x;
+        contacts[i * 5 + 2] = x >> 8;
+        contacts[i * 5 + 3] = y;
+        contacts[i * 5 + 4] = y >> 8;
+    }
+    return n;
+}
+
 static int hid_post_load(void *opaque, int version_id)
 {
     HIDState *s = opaque;
@@ -591,6 +671,35 @@ static const VMStateDescription vmstate_hid_ptr_queue = {
     }
 };
 
+static bool hid_touchscreen_needed(void *opaque)
+{
+    return ((HIDState *)opaque)->touchscreen;
+}
+
+static const VMStateDescription vmstate_hid_touch_queue = {
+    .name = "HIDTouchQueue",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16_ARRAY(touch_x, HIDPointerEvent, 4),
+        VMSTATE_UINT16_ARRAY(touch_y, HIDPointerEvent, 4),
+        VMSTATE_UINT8(touch_down, HIDPointerEvent),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_hid_touch = {
+    .name = "HIDPointerDevice/touch",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = hid_touchscreen_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(ptr.queue, HIDState, QUEUE_LENGTH, 0,
+                             vmstate_hid_touch_queue, HIDPointerEvent),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_hid_ptr_device = {
     .name = "HIDPointerDevice",
     .version_id = 1,
@@ -604,6 +713,10 @@ const VMStateDescription vmstate_hid_ptr_device = {
         VMSTATE_INT32(protocol, HIDState),
         VMSTATE_UINT8(idle, HIDState),
         VMSTATE_END_OF_LIST(),
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_hid_touch,
+        NULL
     }
 };
 

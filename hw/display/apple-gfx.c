@@ -420,6 +420,7 @@ typedef enum AppleGFXEventKind {
     APPLE_GFX_EVENT_CURSOR_SHOW,
     APPLE_GFX_EVENT_CURSOR_MOVE,
     APPLE_GFX_EVENT_POINTER,
+    APPLE_GFX_EVENT_TOUCH,
     APPLE_GFX_EVENT_SCROLL,
     APPLE_GFX_EVENT_KEY,
     APPLE_GFX_EVENT_CLOSE,
@@ -439,6 +440,11 @@ struct AppleGFXEvent {
             uint16_t height;
             uint32_t buttons;
         } pointer;
+        struct {
+            uint8_t slot;
+            uint16_t x, y, width, height;
+            bool down;
+        } touch;
         RvgWindowScroll scroll;
         struct {
             uint16_t usage;
@@ -492,6 +498,30 @@ static void apple_gfx_event_run(AppleGFXEvent *event)
         apple_gfx_input_pointer(d, event->pointer.x, event->pointer.y,
                                 event->pointer.width, event->pointer.height,
                                 event->pointer.buttons);
+        break;
+    case APPLE_GFX_EVENT_TOUCH:
+        if (event->touch.slot < 4 && event->touch.width > 0 &&
+            event->touch.height > 0) {
+            int slot = event->touch.slot;
+            InputMultiTouchType type = event->touch.down ?
+                ((d->input_touches & (1 << slot)) ?
+                 INPUT_MULTI_TOUCH_TYPE_UPDATE : INPUT_MULTI_TOUCH_TYPE_BEGIN) :
+                INPUT_MULTI_TOUCH_TYPE_END;
+
+            qemu_input_queue_mtt_abs(d->con, INPUT_AXIS_X, event->touch.x,
+                                     0, event->touch.width - 1, slot, slot);
+            qemu_input_queue_mtt_abs(d->con, INPUT_AXIS_Y, event->touch.y,
+                                     0, event->touch.height - 1, slot, slot);
+
+            if (event->touch.down) {
+                d->input_touches |= 1 << slot;
+            } else {
+                d->input_touches &= ~(1 << slot);
+            }
+            qemu_input_queue_mtt(d->con, type, slot,
+                                 event->touch.down ? slot : -1);
+            qemu_input_event_sync();
+        }
         break;
     case APPLE_GFX_EVENT_SCROLL:
         apple_gfx_input_scroll(d, &event->scroll);
@@ -807,6 +837,21 @@ static void apple_gfx_window_pointer_cb(void *ctx, uint16_t x, uint16_t y,
     apple_gfx_event_push(event);
 }
 
+static void apple_gfx_window_touch_cb(void *ctx, uint8_t slot, uint16_t x,
+                                      uint16_t y, uint16_t width,
+                                      uint16_t height, bool down)
+{
+    AppleGFXEvent *event = apple_gfx_event_new(ctx, APPLE_GFX_EVENT_TOUCH);
+
+    event->touch.slot = slot;
+    event->touch.x = x;
+    event->touch.y = y;
+    event->touch.width = width;
+    event->touch.height = height;
+    event->touch.down = down;
+    apple_gfx_event_push(event);
+}
+
 static void apple_gfx_window_scroll_cb(void *ctx,
                                        const RvgWindowScroll *scroll)
 {
@@ -1011,6 +1056,7 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
     RvgWindowCallbacks window_callbacks = {
         .struct_size = sizeof(window_callbacks),
         .pointer = apple_gfx_window_pointer_cb,
+        .touch = apple_gfx_window_touch_cb,
         .key = apple_gfx_window_key_cb,
         .close = apple_gfx_window_close_cb,
         .scroll = apple_gfx_window_scroll_cb,

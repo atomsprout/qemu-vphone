@@ -736,6 +736,11 @@ endif
 if host_os in ['darwin', 'linux', 'windows']
   pvg = dependency('reims-vgpu', method: 'pkg-config', static: true,
                    required: get_option('pvg'))
+  if pvg.found() and host_os == 'windows'
+    # SDL3's gamepad support in the static archive uses DirectInput. Older
+    # Windows reims-vgpu.pc files list only the window's system libraries.
+    pvg = declare_dependency(dependencies: [pvg, cc.find_library('dinput8')])
+  endif
 endif
 
 ###############################################

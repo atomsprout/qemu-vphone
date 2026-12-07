@@ -10,6 +10,9 @@
 typedef struct HIDPointerEvent {
     int32_t xdx, ydy; /* relative iff it's a mouse, otherwise absolute */
     int32_t dz, buttons_state;
+    /* Only usb-touchscreen uses these; ordinary tablets keep them zero. */
+    uint16_t touch_x[4], touch_y[4];
+    uint8_t touch_down;
 } HIDPointerEvent;
 
 #define QUEUE_LENGTH    16 /* should be enough for a triple-click */
@@ -40,6 +43,7 @@ struct HIDState {
     uint32_t head; /* index into circular queue */
     uint32_t n;
     int kind;
+    bool touchscreen;
     int32_t protocol;
     uint8_t idle;
     bool idle_pending;
@@ -50,6 +54,8 @@ struct HIDState {
 
 void hid_init(HIDState *hs, int kind, HIDEventFunc event);
 void hid_reset(HIDState *hs);
+void hid_touchscreen_init(HIDState *hs);
+int hid_touchscreen_poll(HIDState *hs, uint8_t *tablet, uint8_t *contacts);
 void hid_free(HIDState *hs);
 
 bool hid_has_events(HIDState *hs);
