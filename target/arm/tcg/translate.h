@@ -25,6 +25,13 @@ typedef struct DisasContext {
     DisasContextBase base;
     /* vphone-linux VPHONE_LONG_TB: side exits, emitted after the TB's end. */
     int vphone_nside;
+    /* vphone-linux VPHONE_FLAGS: the last compare, for conditions after it. */
+    enum { VPHONE_CC_NONE, VPHONE_CC_SUB, VPHONE_CC_LOGIC } vphone_cc;
+    bool vphone_cc_sf;
+    target_ulong vphone_cc_pc;
+    TCGv_i64 vphone_cc_a, vphone_cc_b;
+    target_ulong vphone_scan_end;
+    CPUARMState *vphone_env;
     struct {
         DisasLabel l;
         target_ulong pc_curr;

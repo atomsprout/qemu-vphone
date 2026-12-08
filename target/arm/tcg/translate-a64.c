@@ -411,6 +411,290 @@ static void a64_test_cc(DisasCompare64 *c64, int cc)
     tcg_gen_ext_i32_i64(c64->value, c32.value);
 }
 
+/*
+ * vphone-linux: condition flags. QEMU keeps N, Z, C and V in four words of
+ * the CPU state, so a compare costs about a dozen host instructions and four
+ * stores, while most are followed by one conditional branch or select and
+ * then overwritten. With VPHONE_FLAGS=1 (0, the default: off)
+ *  - a condition right after a SUBS/CMP or ANDS/TST compares its operands
+ *    directly (vphone_cc_*);
+ *  - where the code ahead overwrites the flags on every path before anything
+ *    could read them, they are discarded, and TCG drops what computed them.
+ * The scan ahead reads only this page, forward from the TB's start, stops at
+ * anything it does not know, calls and returns included, and the TB is made
+ * to cover what was scanned, so changing that code invalidates the TB. An
+ * exception in between saves and restores a meaningless value.
+ */
+static bool vphone_flags(DisasContext *s)
+{
+    static int on = -1;
+
+    if (unlikely(on < 0)) {
+        const char *e = getenv("VPHONE_FLAGS");
+        on = e && *e && *e != '0';
+    }
+    return on && !s->ss_active && !vphone_ab("flags_off");
+}
+
+typedef enum {
+    VPHONE_NZCV_NONE,    /* neither reads nor writes the flags */
+    VPHONE_NZCV_KILL,    /* writes all of them, reads none */
+    VPHONE_NZCV_SELECT,  /* reads them, writes none */
+    VPHONE_NZCV_B,       /* B */
+    VPHONE_NZCV_CB,      /* CBZ, CBNZ, TBZ, TBNZ */
+    VPHONE_NZCV_STOP,    /* anything else */
+} VphoneNzcv;
+
+static VphoneNzcv vphone_nzcv_effect(uint32_t insn)
+{
+    switch (extract32(insn, 25, 4)) {
+    case 0x8: case 0x9: /* data processing, immediate */
+        if ((insn & 0x1f800000) == 0x11800000) {
+            return VPHONE_NZCV_STOP; /* with tags, min/max */
+        }
+        if ((insn & 0x1f000000) == 0x11000000) {
+            return insn & (1 << 29) ? VPHONE_NZCV_KILL : VPHONE_NZCV_NONE;
+        }
+        if ((insn & 0x1f800000) == 0x12000000) {
+            return extract32(insn, 29, 2) == 3 ? VPHONE_NZCV_KILL : VPHONE_NZCV_NONE;
+        }
+        return VPHONE_NZCV_NONE;
+    case 0x5: case 0xd: /* data processing, register */
+        if ((insn & 0x1f000000) == 0x0a000000) {
+            return extract32(insn, 29, 2) == 3 ? VPHONE_NZCV_KILL : VPHONE_NZCV_NONE;
+        }
+        if ((insn & 0x1f000000) == 0x0b000000) {
+            return insn & (1 << 29) ? VPHONE_NZCV_KILL : VPHONE_NZCV_NONE;
+        }
+        if ((insn & 0x3fe00000) == 0x1a800000) {
+            return VPHONE_NZCV_SELECT;
+        }
+        if ((insn & 0x3fe00000) == 0x1ac00000 || (insn & 0x7f000000) == 0x1b000000) {
+            return VPHONE_NZCV_NONE;
+        }
+        return VPHONE_NZCV_STOP;
+    case 0x4: case 0x6: case 0xc: case 0xe: /* loads and stores */
+        if ((insn & 0x3b200c00) == 0x19000400) {
+            return VPHONE_NZCV_STOP; /* memory copy and set (MOPS) */
+        }
+        return VPHONE_NZCV_NONE;
+    case 0x7: case 0xf: /* vector and floating point */
+        if ((insn & 0xff200000) == 0x1e200000) {
+            switch (extract32(insn, 10, 2)) {
+            case 0:
+                if ((insn & 0xfffffc00) == 0x1e7e0000) {
+                    return VPHONE_NZCV_KILL; /* FJCVTZS */
+                }
+                if (extract32(insn, 10, 6) == 0x08) {
+                    /* FCMP, FCMPE: let the reserved encodings be */
+                    return extract32(insn, 14, 2) == 0 && extract32(insn, 0, 3) == 0
+                           ? VPHONE_NZCV_KILL : VPHONE_NZCV_STOP;
+                }
+                return VPHONE_NZCV_NONE;
+            case 1:
+                return VPHONE_NZCV_STOP;
+            case 3:
+                return VPHONE_NZCV_SELECT;
+            }
+        }
+        return VPHONE_NZCV_NONE;
+    case 0xa: case 0xb: /* branches and system */
+        if ((insn & 0xfc000000) == 0x14000000) {
+            return VPHONE_NZCV_B;
+        }
+        if ((insn & 0x7c000000) == 0x34000000) {
+            return VPHONE_NZCV_CB;
+        }
+        if ((insn & 0xfffff01f) == 0xd503201f || (insn & 0xfffff000) == 0xd5033000) {
+            return VPHONE_NZCV_NONE; /* hints, PAC, barriers */
+        }
+        return VPHONE_NZCV_STOP;
+    }
+    return VPHONE_NZCV_STOP;
+}
+
+/* Are the flags overwritten on every path from @pc before anything reads them? */
+static bool vphone_nzcv_dead(DisasContext *s, target_ulong pc, int *budget)
+{
+    while ((*budget)-- > 0) {
+        uint32_t insn;
+        int64_t diff;
+
+        if (pc < s->base.pc_first || !translator_is_same_page(&s->base, pc) ||
+            tb_page_addr0(s->base.tb) == -1) {
+            return false;
+        }
+        insn = arm_ldl_code(s->vphone_env, &s->base, pc, s->sctlr_b);
+        s->vphone_scan_end = MAX(s->vphone_scan_end, pc + 4);
+        switch (vphone_nzcv_effect(insn)) {
+        case VPHONE_NZCV_NONE:
+            pc += 4;
+            break;
+        case VPHONE_NZCV_KILL:
+            return true;
+        case VPHONE_NZCV_B:
+            pc += (int64_t)sextract32(insn, 0, 26) * 4;
+            break;
+        case VPHONE_NZCV_CB:
+            diff = (insn & (1 << 25) ? sextract32(insn, 5, 14)
+                                     : sextract32(insn, 5, 19)) * (int64_t)4;
+            if (!vphone_nzcv_dead(s, pc + diff, budget)) {
+                return false;
+            }
+            pc += 4;
+            break;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+#define VPHONE_NZCV_BUDGET 16
+
+static void vphone_nzcv_discard(void)
+{
+    tcg_gen_discard_i32(cpu_NF);
+    tcg_gen_discard_i32(cpu_ZF);
+    tcg_gen_discard_i32(cpu_CF);
+    tcg_gen_discard_i32(cpu_VF);
+}
+
+/* Before the operation: its destination may be one of its operands. */
+static void vphone_cc_set(DisasContext *s, int op, bool sf, TCGv_i64 a, TCGv_i64 b)
+{
+    if (!vphone_flags(s)) {
+        return;
+    }
+    s->vphone_cc = op;
+    s->vphone_cc_sf = sf;
+    s->vphone_cc_pc = s->pc_curr;
+    s->vphone_cc_a = tcg_temp_new_i64();
+    tcg_gen_mov_i64(s->vphone_cc_a, a);
+    s->vphone_cc_b = tcg_temp_new_i64();
+    tcg_gen_mov_i64(s->vphone_cc_b, b);
+}
+
+/* @cc as a comparison of the last compare's operands, if it can be one. */
+static bool vphone_cc_cond(DisasContext *s, int cc, TCGCond *cond)
+{
+    static const TCGCond sub[16] = {
+        [0] = TCG_COND_EQ, [1] = TCG_COND_NE, [2] = TCG_COND_GEU, [3] = TCG_COND_LTU,
+        [8] = TCG_COND_GTU, [9] = TCG_COND_LEU, [10] = TCG_COND_GE,
+        [11] = TCG_COND_LT, [12] = TCG_COND_GT, [13] = TCG_COND_LE,
+    };
+    static const TCGCond logic[16] = { /* with 0; C and V are 0 */
+        [0] = TCG_COND_EQ, [1] = TCG_COND_NE, [4] = TCG_COND_LT, [5] = TCG_COND_GE,
+        [10] = TCG_COND_GE, [11] = TCG_COND_LT, [12] = TCG_COND_GT, [13] = TCG_COND_LE,
+    };
+
+    QEMU_BUILD_BUG_ON(TCG_COND_NEVER != 0);
+    if (s->vphone_cc == VPHONE_CC_NONE) {
+        return false;
+    }
+    *cond = (s->vphone_cc == VPHONE_CC_SUB ? sub : logic)[cc & 15];
+    return *cond != TCG_COND_NEVER;
+}
+
+/* B.cond: branch to @l when @cc holds. */
+static void vphone_gen_test_cc(DisasContext *s, int cc, TCGLabel *l, int64_t diff)
+{
+    TCGCond cond;
+    bool dead = false;
+
+    if (!vphone_flags(s)) {
+        arm_gen_test_cc(cc, l);
+        return;
+    }
+    {
+        int budget = VPHONE_NZCV_BUDGET;
+
+        dead = vphone_nzcv_dead(s, s->pc_curr + 4, &budget) &&
+               vphone_nzcv_dead(s, s->pc_curr + diff, &budget);
+    }
+    if (vphone_cc_cond(s, cc, &cond)) {
+        if (dead) {
+            vphone_nzcv_discard();
+        }
+        if (s->vphone_cc_sf) {
+            tcg_gen_brcond_i64(cond, s->vphone_cc_a, s->vphone_cc_b, l);
+        } else {
+            TCGv_i32 a = tcg_temp_new_i32(), b = tcg_temp_new_i32();
+
+            tcg_gen_extrl_i64_i32(a, s->vphone_cc_a);
+            tcg_gen_extrl_i64_i32(b, s->vphone_cc_b);
+            tcg_gen_brcond_i32(cond, a, b, l);
+        }
+    } else {
+        DisasCompare c;
+
+        arm_test_cc(&c, cc);
+        if (dead) {
+            TCGv_i32 v = tcg_temp_new_i32();
+
+            tcg_gen_mov_i32(v, c.value);
+            vphone_nzcv_discard();
+            c.value = v;
+        }
+        arm_jump_cc(&c, l);
+    }
+    /* Past the branch the operands would have to be kept in memory. */
+    s->vphone_cc = VPHONE_CC_NONE;
+}
+
+/* CSEL and FCSEL: @cc as a comparison of *@a with *@b. */
+static TCGCond vphone_sel_cc(DisasContext *s, int cc, TCGv_i64 *a, TCGv_i64 *b)
+{
+    DisasCompare64 c;
+    TCGCond cond;
+
+    if (vphone_flags(s) && vphone_cc_cond(s, cc, &cond)) {
+        if (s->vphone_cc_sf) {
+            *a = s->vphone_cc_a;
+            *b = s->vphone_cc_b;
+        } else {
+            *a = tcg_temp_new_i64();
+            *b = tcg_temp_new_i64();
+            if (is_signed_cond(cond)) {
+                tcg_gen_ext32s_i64(*a, s->vphone_cc_a);
+                tcg_gen_ext32s_i64(*b, s->vphone_cc_b);
+            } else {
+                tcg_gen_ext32u_i64(*a, s->vphone_cc_a);
+                tcg_gen_ext32u_i64(*b, s->vphone_cc_b);
+            }
+        }
+        return cond;
+    }
+    a64_test_cc(&c, cc);
+    *a = c.value;
+    *b = tcg_constant_i64(0);
+    return c.cond;
+}
+
+/* After each instruction: is the last compare still the flags' value? */
+static void vphone_cc_after(DisasContext *s, uint32_t insn)
+{
+    VphoneNzcv e;
+
+    if (!vphone_flags(s)) {
+        return;
+    }
+    e = vphone_nzcv_effect(insn);
+    if (s->vphone_cc != VPHONE_CC_NONE && s->vphone_cc_pc != s->pc_curr &&
+        e != VPHONE_NZCV_NONE && e != VPHONE_NZCV_SELECT &&
+        e != VPHONE_NZCV_B && e != VPHONE_NZCV_CB) {
+        s->vphone_cc = VPHONE_CC_NONE;
+    }
+    if (e == VPHONE_NZCV_SELECT && s->base.is_jmp == DISAS_NEXT) {
+        int budget = VPHONE_NZCV_BUDGET;
+
+        if (vphone_nzcv_dead(s, s->pc_curr + 4, &budget)) {
+            vphone_nzcv_discard();
+            s->vphone_cc = VPHONE_CC_NONE;
+        }
+    }
+}
+
 static void gen_rebuild_hflags(DisasContext *s)
 {
     gen_helper_rebuild_hflags_a64(tcg_env, tcg_constant_i32(s->current_el));
@@ -2285,7 +2569,7 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
     if (a->cond < 0x0e) {
         /* genuinely conditional branches */
         DisasLabel match = gen_disas_label(s);
-        arm_gen_test_cc(a->cond, match.label);
+        vphone_gen_test_cc(s, a->cond, match.label, a->imm);
         if (vphone_side_exit_ok(s, a->imm)) {
             vphone_side_exit(s, match, a->imm);
             return true;
@@ -5408,6 +5692,9 @@ static bool gen_rri(DisasContext *s, arg_rri_sf *a,
     TCGv_i64 tcg_rd = rd_sp ? cpu_reg_sp(s, a->rd) : cpu_reg(s, a->rd);
     TCGv_i64 tcg_imm = tcg_constant_i64(a->imm);
 
+    if (fn == gen_sub64_CC || fn == gen_sub32_CC) {
+        vphone_cc_set(s, VPHONE_CC_SUB, a->sf, tcg_rn, tcg_imm);
+    }
     fn(tcg_rd, tcg_rn, tcg_imm);
     if (!a->sf) {
         tcg_gen_ext32u_i64(tcg_rd, tcg_rd);
@@ -5581,6 +5868,7 @@ static bool gen_rri_log(DisasContext *s, arg_rri_log *a, bool set_cc,
 
     fn(tcg_rd, tcg_rn, imm);
     if (set_cc) {
+        vphone_cc_set(s, VPHONE_CC_LOGIC, a->sf, tcg_rd, tcg_constant_i64(0));
         gen_logic_CC(a->sf, tcg_rd);
     }
     if (!a->sf) {
@@ -8852,7 +9140,8 @@ static bool trans_ADDP_s(DisasContext *s, arg_rr_e *a)
 static bool trans_FCSEL(DisasContext *s, arg_FCSEL *a)
 {
     TCGv_i64 t_true, t_false;
-    DisasCompare64 c;
+    TCGv_i64 ca, cb;
+    TCGCond cond;
     int check = fp_access_check_scalar_hsd(s, a->esz);
 
     if (check <= 0) {
@@ -8865,9 +9154,8 @@ static bool trans_FCSEL(DisasContext *s, arg_FCSEL *a)
     read_vec_element(s, t_true, a->rn, 0, a->esz);
     read_vec_element(s, t_false, a->rm, 0, a->esz);
 
-    a64_test_cc(&c, a->cond);
-    tcg_gen_movcond_i64(c.cond, t_true, c.value, tcg_constant_i64(0),
-                        t_true, t_false);
+    cond = vphone_sel_cc(s, a->cond, &ca, &cb);
+    tcg_gen_movcond_i64(cond, t_true, ca, cb, t_true, t_false);
 
     /*
      * Note that sregs & hregs write back zeros to the high bits,
@@ -10536,6 +10824,7 @@ static bool do_logic_reg(DisasContext *s, arg_logic_shift *a,
         tcg_gen_ext32u_i64(tcg_rd, tcg_rd);
     }
     if (setflags) {
+        vphone_cc_set(s, VPHONE_CC_LOGIC, a->sf, tcg_rd, tcg_constant_i64(0));
         gen_logic_CC(a->sf, tcg_rd);
     }
     return true;
@@ -10604,6 +10893,7 @@ static inline bool do_addsub_ext(DisasContext *s, arg_addsub_ext *a,
         }
     } else {
         if (sub_op) {
+            vphone_cc_set(s, VPHONE_CC_SUB, a->sf, tcg_rn, tcg_rm);
             gen_sub_CC(a->sf, tcg_rd, tcg_rn, tcg_rm);
         } else {
             gen_add_CC(a->sf, tcg_rd, tcg_rn, tcg_rm);
@@ -10643,6 +10933,7 @@ static inline bool do_addsub_reg(DisasContext *s, arg_addsub_shift *a,
         }
     } else {
         if (sub_op) {
+            vphone_cc_set(s, VPHONE_CC_SUB, a->sf, tcg_rn, tcg_rm);
             gen_sub_CC(a->sf, tcg_rd, tcg_rn, tcg_rm);
         } else {
             gen_add_CC(a->sf, tcg_rd, tcg_rn, tcg_rm);
@@ -10877,19 +11168,15 @@ static bool trans_CCMP(DisasContext *s, arg_CCMP *a)
 static bool trans_CSEL(DisasContext *s, arg_CSEL *a)
 {
     TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
-    TCGv_i64 zero = tcg_constant_i64(0);
-    DisasCompare64 c;
-
-    a64_test_cc(&c, a->cond);
+    TCGv_i64 ca, cb;
+    TCGCond cond = vphone_sel_cc(s, a->cond, &ca, &cb);
 
     if (a->rn == 31 && a->rm == 31 && (a->else_inc ^ a->else_inv)) {
         /* CSET & CSETM.  */
         if (a->else_inv) {
-            tcg_gen_negsetcond_i64(tcg_invert_cond(c.cond),
-                                   tcg_rd, c.value, zero);
+            tcg_gen_negsetcond_i64(tcg_invert_cond(cond), tcg_rd, ca, cb);
         } else {
-            tcg_gen_setcond_i64(tcg_invert_cond(c.cond),
-                                tcg_rd, c.value, zero);
+            tcg_gen_setcond_i64(tcg_invert_cond(cond), tcg_rd, ca, cb);
         }
     } else {
         TCGv_i64 t_true = cpu_reg(s, a->rn);
@@ -10902,7 +11189,7 @@ static bool trans_CSEL(DisasContext *s, arg_CSEL *a)
         } else if (a->else_inc) {
             tcg_gen_addi_i64(t_false, t_false, 1);
         }
-        tcg_gen_movcond_i64(c.cond, tcg_rd, c.value, zero, t_true, t_false);
+        tcg_gen_movcond_i64(cond, tcg_rd, ca, cb, t_true, t_false);
     }
 
     if (!a->sf) {
@@ -13161,6 +13448,7 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         return;
     }
 
+    s->vphone_env = env;
     s->pc_curr = pc;
     insn = arm_ldl_code(env, &s->base, pc, s->sctlr_b);
     s->insn = insn;
@@ -13212,6 +13500,7 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         !disas_sve(s, insn)) {
         disas_a64_legacy(s, insn);
     }
+    vphone_cc_after(s, insn);
 
     /*
      * After execution of most insns, btype is reset to 0.
@@ -13292,6 +13581,8 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
         }
     }
     vphone_gen_side_exits(dc);
+    /* Cover the code the flags depend on (VPHONE_FLAGS). */
+    dc->base.pc_next = MAX(dc->base.pc_next, dc->vphone_scan_end);
 }
 
 const TranslatorOps aarch64_translator_ops = {
