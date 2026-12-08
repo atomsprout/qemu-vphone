@@ -74,6 +74,12 @@ static void *mttcg_cpu_thread_fn(void *arg)
     force_rcu.cpu = cpu;
     rcu_add_force_rcu_notifier(&force_rcu.notifier);
     tcg_register_thread();
+#ifdef _WIN32
+    /* The guest's CPUs, not the SEP's, which comes after them. */
+    if (cpu->cpu_index < current_machine->smp.cpus) {
+        vphone_win32_use_fast_cores();
+    }
+#endif
 
     bql_lock();
     qemu_thread_get_self(cpu->thread);

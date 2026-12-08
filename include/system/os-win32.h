@@ -103,6 +103,8 @@ static inline void os_setup_post(void) {}
 static inline void os_set_proc_name(const char *dummy) {}
 void os_set_line_buffering(void);
 void os_setup_early_signal_handling(void);
+/* vphone-windows: the calling thread on the fast cores, where VPHONE_CPUS=tiered asks for it */
+void vphone_win32_use_fast_cores(void);
 
 int getpagesize(void);
 
