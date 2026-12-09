@@ -312,6 +312,50 @@ static void virtio_snd_handle_pcm_set_params(VirtIOSound *s,
 }
 
 /*
+ * vphone: iOS's own output to this device peaks at about -26 dBFS at full volume (a lock click,
+ * measured 2026-12-09), which is quiet on a PC. Raise what it plays by VPHONE_SOUND_GAIN (default 4,
+ * 1 leaves it as it is, at most 16), with samples held to full scale. Float and 16-bit samples only.
+ */
+static float vphone_sound_gain(void)
+{
+    static float gain = -1.0f;
+    if (gain < 0.0f) {
+        const char *text = getenv("VPHONE_SOUND_GAIN");
+        float value = text ? strtof(text, NULL) : 4.0f;
+        gain = (value >= 1.0f && value <= 16.0f) ? value : (text ? 1.0f : 4.0f);
+    }
+    return gain;
+}
+
+static void vphone_sound_raise(uint32_t format, uint8_t *data, size_t size)
+{
+    float gain = vphone_sound_gain();
+    size_t i;
+
+    if (gain == 1.0f) {
+        return;
+    }
+    if (format == VIRTIO_SND_PCM_FMT_FLOAT) {
+        for (i = 0; i + 4 <= size; i += 4) {
+            float x;
+            memcpy(&x, data + i, 4);
+            x *= gain;
+            x = x > 1.0f ? 1.0f : (x < -1.0f ? -1.0f : x);
+            memcpy(data + i, &x, 4);
+        }
+    } else if (format == VIRTIO_SND_PCM_FMT_S16) {
+        for (i = 0; i + 2 <= size; i += 2) {
+            int16_t x;
+            float y;
+            memcpy(&x, data + i, 2);
+            y = x * gain;
+            x = y > 32767.0f ? 32767 : (y < -32768.0f ? -32768 : (int16_t)y);
+            memcpy(data + i, &x, 2);
+        }
+    }
+}
+
+/*
  * Get a QEMU Audiosystem compatible format value from a VIRTIO_SND_PCM_FMT_*
  */
 static AudioFormat virtio_snd_get_qemu_format(uint32_t format)
@@ -1163,6 +1207,8 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
                            sizeof(virtio_snd_pcm_xfer),
                            buffer->data,
                            buffer->size);
+                vphone_sound_raise(stream->params.format, buffer->data,
+                                   buffer->size);
                 buffer->populated = true;
             }
             for (;;) {
