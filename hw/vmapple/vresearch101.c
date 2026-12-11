@@ -60,6 +60,8 @@
 #include "qemu/bitmap.h"
 #include "qobject/qlist.h"
 #include "system/reset.h"
+#include "system/tcg.h"
+#include "exec/tb-flush.h"
 #include "system/runstate.h"
 #include "system/system.h"
 #include "system/block-backend-global-state.h"
@@ -1300,9 +1302,43 @@ static void create_aux_virtio_blk(VResearchMachineState *vms)
     qdev_realize_and_unref(dev, BUS(vms->bus), &error_fatal);
 }
 
+/*
+ * A restart from inside the phone (PSCI SYSTEM_RESET, QMP system_reset).
+ * Virtualization.framework gives a restarted guest new, zeroed memory, and the
+ * boot ROM counts on it: its own variables are in RAM and it does not clear
+ * them. With the last run's values there it stopped in its halt loop before
+ * its first serial line, and the phone never came back. So clear RAM, the
+ * boot ROM's scratch RAM and the guest-written implementation-defined
+ * registers here. The memory is written behind TCG's back, so its translated
+ * code goes too.
+ */
 static void vresearch_reset(void *opaque)
 {
     VResearchMachineState *vms = opaque;
+    MachineState *machine = MACHINE(vms);
+    static bool started;
+
+    if (started) {
+        memset(memory_region_get_ram_ptr(machine->ram), 0,
+               memory_region_size(machine->ram));
+        memory_region_set_dirty(machine->ram, 0,
+                                memory_region_size(machine->ram));
+        memset(memory_region_get_ram_ptr(&vms->scratch_mr), 0,
+               memory_region_size(&vms->scratch_mr));
+        memory_region_set_dirty(&vms->scratch_mr, 0,
+                                memory_region_size(&vms->scratch_mr));
+        memset(impdef_val, 0, sizeof(impdef_val));
+        for (int idx = 0; idx < IMPDEF_MAX_CPUS; idx++) {
+            for (int i = 0; i < ARRAY_SIZE(impdef_reset); i++) {
+                impdef_val[idx][impdef_reset[i].op1][impdef_reset[i].crm]
+                          [impdef_reset[i].op2] = impdef_reset[i].value;
+            }
+        }
+        if (tcg_enabled()) {
+            queue_tb_flush(first_cpu);
+        }
+    }
+    started = true;
 
     cpu_set_pc(first_cpu, vms->memmap[VR_FIRMWARE].base);
     if (vms->sep_cpu) {
