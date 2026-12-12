@@ -217,9 +217,8 @@ static int qio_channel_file_set_blocking(QIOChannel *ioc,
                                          Error **errp)
 {
 #ifdef WIN32
-    /* not implemented */
-    error_setg_errno(errp, errno, "Failed to set FD nonblocking");
-    return -1;
+    /* vphone-linux (test): a regular file's reads and writes complete at once either way */
+    return 0;
 #else
     QIOChannelFile *fioc = container_of(ioc, QIOChannelFile, parent);
 

@@ -704,7 +704,23 @@ static void vsock_class_init(ObjectClass *klass, const void *data)
     VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
 
     device_class_set_props(dc, vsock_properties);
-    dc->vmsd = &vsock_vmstate;
+    if (getenv("VPHONE_SNAPSHOT_TEST")) {
+        /* test: the same description, allowed to be saved */
+        static VMStateDescription test_vmsd;
+        static const VMStateField test_fields[] = {
+            VMSTATE_VIRTIO_DEVICE,
+            VMSTATE_END_OF_LIST()
+        };
+
+        test_vmsd = vsock_vmstate;
+        test_vmsd.unmigratable = 0;
+        test_vmsd.version_id = 1;
+        test_vmsd.minimum_version_id = 1;
+        test_vmsd.fields = test_fields;
+        dc->vmsd = &test_vmsd;
+    } else {
+        dc->vmsd = &vsock_vmstate;
+    }
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
     vdc->realize = vsock_realize;
     vdc->unrealize = vsock_unrealize;

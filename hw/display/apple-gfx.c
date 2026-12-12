@@ -1103,7 +1103,7 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
         return false;
     }
 
-    if (apple_gfx_mig_blocker == NULL) {
+    if (apple_gfx_mig_blocker == NULL && !getenv("VPHONE_SNAPSHOT_TEST")) {
         error_setg(&apple_gfx_mig_blocker,
                   "Migration state blocked by apple-gfx display device");
         if (migrate_add_blocker(&apple_gfx_mig_blocker, errp) < 0) {

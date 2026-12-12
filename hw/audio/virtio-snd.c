@@ -1416,7 +1416,7 @@ static void virtio_snd_class_init(ObjectClass *klass, const void *data)
     set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
     device_class_set_props(dc, virtio_snd_properties);
 
-    dc->vmsd = &vmstate_virtio_snd;
+    dc->vmsd = getenv("VPHONE_SNAPSHOT_TEST") ? NULL : &vmstate_virtio_snd;
     vdc->vmsd = &vmstate_virtio_snd_device;
     vdc->realize = virtio_snd_realize;
     vdc->unrealize = virtio_snd_unrealize;

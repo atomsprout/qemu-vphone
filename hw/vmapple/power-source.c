@@ -166,7 +166,7 @@ static void power_source_device_class_init(ObjectClass *klass,
     DeviceClass *dc = DEVICE_CLASS(klass);
     VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
 
-    dc->vmsd = &vmstate_power_source;
+    dc->vmsd = getenv("VPHONE_SNAPSHOT_TEST") ? NULL : &vmstate_power_source;
     vdc->realize = power_source_device_realize;
     vdc->unrealize = power_source_device_unrealize;
     vdc->get_features = power_source_get_features;

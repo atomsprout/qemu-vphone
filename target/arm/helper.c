@@ -248,7 +248,7 @@ void init_cpreg_list(ARMCPU *cpu)
     cpu->cpreg_values = g_new(uint64_t, arraylen);
     cpu->cpreg_vmstate_indexes = g_new(uint64_t, arraylen);
     cpu->cpreg_vmstate_values = g_new(uint64_t, arraylen);
-    cpu->cpreg_vmstate_array_len = cpu->cpreg_array_len;
+    cpu->cpreg_vmstate_array_len = arraylen;
 
     cpreg_key_array_algo_sort(key_array);
 
