@@ -159,9 +159,213 @@ static void vphone_win32_host_tuning(void)
     }
 }
 
+
+/*
+ * vphone-windows: a crash record and a minidump.
+ *
+ * When a thread of the emulator faults and nothing handles it (a graphics driver's own threads
+ * included), Windows ends the process and the log says nothing. This filter adds a record to
+ * stderr (qemu.err.log): the exception, the module and offset where it happened, the thread's
+ * name and its call stack as module and offset. It also writes a small minidump (thread stacks
+ * and the module list) into the folder VPHONE_CRASH_DIR names, with Windows' own dbghelp.dll.
+ * Then Windows goes on as before. VPHONE_TEST_CRASH=<seconds> faults a thread on purpose.
+ */
+static LONG vphone_crash_busy;
+static wchar_t vphone_crash_dir[MAX_PATH];
+
+static void G_GNUC_PRINTF(1, 2) vphone_crash_out(const char *fmt, ...)
+{
+    char line[768];
+    va_list ap;
+    DWORD done;
+    int n;
+
+    va_start(ap, fmt);
+    n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        return;
+    }
+    if (n >= (int)sizeof(line)) {
+        n = sizeof(line) - 1;
+    }
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, n, &done, NULL);
+}
+
+/* "module.dll+0x1234" for an address in a loaded module: the file's name only, never its path. */
+static void vphone_crash_where(DWORD64 addr, char *out, size_t size)
+{
+    HMODULE module = NULL;
+    char path[MAX_PATH];
+
+    if (addr && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)(uintptr_t)addr, &module) && module &&
+        GetModuleFileNameA(module, path, sizeof(path))) {
+        const char *name = strrchr(path, '\\');
+        snprintf(out, size, "%s+0x%llx", name ? name + 1 : path,
+                 (unsigned long long)(addr - (DWORD64)(uintptr_t)module));
+    } else {
+        snprintf(out, size, "0x%llx (no module)", (unsigned long long)addr);
+    }
+}
+
+static void vphone_crash_dump(EXCEPTION_POINTERS *info)
+{
+    typedef BOOL (WINAPI *WriteDump)(HANDLE, DWORD, HANDLE, int, void *, void *, void *);
+#pragma pack(push, 4)
+    struct {
+        DWORD thread;
+        EXCEPTION_POINTERS *pointers;
+        BOOL client;
+    } about = { GetCurrentThreadId(), info, FALSE };
+#pragma pack(pop)
+    wchar_t path[MAX_PATH + 64];
+    SYSTEMTIME now;
+    HMODULE dbghelp;
+    WriteDump write_dump;
+    HANDLE file;
+    BOOL ok;
+    DWORD error;
+
+    if (!vphone_crash_dir[0]) {
+        vphone_crash_out("vphone: crash: no dump: VPHONE_CRASH_DIR is not set\n");
+        return;
+    }
+    dbghelp = LoadLibraryW(L"dbghelp.dll");
+    write_dump = dbghelp ? (WriteDump)(void *)GetProcAddress(dbghelp, "MiniDumpWriteDump") : NULL;
+    if (!write_dump) {
+        vphone_crash_out("vphone: crash: no dump: dbghelp.dll has no MiniDumpWriteDump\n");
+        return;
+    }
+    GetLocalTime(&now);
+    _snwprintf(path, ARRAY_SIZE(path), L"%ls\\crash-%04u%02u%02u-%02u%02u%02u.dmp",
+               vphone_crash_dir, now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
+               now.wSecond);
+    path[ARRAY_SIZE(path) - 1] = 0;
+    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        vphone_crash_out("vphone: crash: no dump: the file could not be made (error %lu)\n",
+                         GetLastError());
+        return;
+    }
+    /* MiniDumpNormal | MiniDumpWithUnloadedModules | MiniDumpWithThreadInfo */
+    ok = write_dump(GetCurrentProcess(), GetCurrentProcessId(), file, 0x0 | 0x20 | 0x1000,
+                    &about, NULL, NULL);
+    error = GetLastError();
+    CloseHandle(file);
+    if (ok) {
+        vphone_crash_out("vphone: crash: dump saved: crash-%04u%02u%02u-%02u%02u%02u.dmp\n",
+                         now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+    } else {
+        DeleteFileW(path);
+        vphone_crash_out("vphone: crash: no dump: MiniDumpWriteDump failed (error 0x%lx)\n", error);
+    }
+}
+
+static LONG WINAPI vphone_crash_filter(EXCEPTION_POINTERS *info)
+{
+    typedef HRESULT (WINAPI *GetDescription)(HANDLE, PWSTR *);
+    EXCEPTION_RECORD *record = info->ExceptionRecord;
+    GetDescription describe;
+    char where[MAX_PATH + 32];
+    char name[128] = "";
+    PWSTR wide = NULL;
+
+    if (InterlockedExchange(&vphone_crash_busy, 1)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    describe = (GetDescription)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),
+                                                      "GetThreadDescription");
+    if (describe && SUCCEEDED(describe(GetCurrentThread(), &wide)) && wide) {
+        WideCharToMultiByte(CP_UTF8, 0, wide, -1, name, sizeof(name) - 1, NULL, NULL);
+        LocalFree(wide);
+    }
+    vphone_crash_where((DWORD64)(uintptr_t)record->ExceptionAddress, where, sizeof(where));
+    vphone_crash_out("vphone: crash: exception 0x%08lx at %s, thread %lu \"%s\"\n",
+                     record->ExceptionCode, where, GetCurrentThreadId(), name);
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2) {
+        ULONG_PTR kind = record->ExceptionInformation[0];
+        vphone_crash_out("vphone: crash: access violation: %s address 0x%llx\n",
+                         kind == 0 ? "read of" : kind == 1 ? "write to" : "execution of",
+                         (unsigned long long)record->ExceptionInformation[1]);
+    }
+#ifdef __x86_64__
+    {
+        CONTEXT context = *info->ContextRecord;
+        int frame;
+
+        for (frame = 0; frame < 48 && context.Rip; frame++) {
+            DWORD64 base = 0;
+            PRUNTIME_FUNCTION function;
+
+            vphone_crash_where(context.Rip, where, sizeof(where));
+            vphone_crash_out("vphone: crash: #%d %s\n", frame, where);
+            function = RtlLookupFunctionEntry(context.Rip, &base, NULL);
+            if (function) {
+                void *handler_data;
+                DWORD64 establisher;
+
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context,
+                                 &handler_data, &establisher, NULL);
+            } else {
+                /* No unwind data (generated code, or a leaf): the return address is on top. */
+                if (IsBadReadPtr((void *)(uintptr_t)context.Rsp, 8)) {
+                    break;
+                }
+                context.Rip = *(DWORD64 *)(uintptr_t)context.Rsp;
+                context.Rsp += 8;
+            }
+        }
+    }
+#endif
+    vphone_crash_dump(info);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void __attribute__((noinline)) vphone_test_crash_now(volatile int *where)
+{
+    *where = 1;
+}
+
+static DWORD WINAPI vphone_test_crash_thread(void *seconds)
+{
+    typedef HRESULT (WINAPI *SetDescription)(HANDLE, PCWSTR);
+    SetDescription describe = (SetDescription)(void *)GetProcAddress(
+        GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription");
+
+    if (describe) {
+        describe(GetCurrentThread(), L"vphone-test-crash");
+    }
+    Sleep((DWORD)(uintptr_t)seconds * 1000);
+    fprintf(stderr, "vphone: VPHONE_TEST_CRASH: faulting this thread on purpose\n");
+    vphone_test_crash_now(NULL);
+    return 0;
+}
+
+static void vphone_crash_setup(void)
+{
+    const char *test = getenv("VPHONE_TEST_CRASH");
+    DWORD length = GetEnvironmentVariableW(L"VPHONE_CRASH_DIR", vphone_crash_dir,
+                                           ARRAY_SIZE(vphone_crash_dir));
+
+    if (length == 0 || length >= ARRAY_SIZE(vphone_crash_dir)) {
+        vphone_crash_dir[0] = 0;
+    }
+    SetUnhandledExceptionFilter(vphone_crash_filter);
+    if (test && atoi(test) > 0) {
+        HANDLE thread = CreateThread(NULL, 0, vphone_test_crash_thread,
+                                     (void *)(uintptr_t)atoi(test), 0, NULL);
+        if (thread) {
+            CloseHandle(thread);
+        }
+    }
+}
+
 void os_setup_early_signal_handling(void)
 {
     vphone_win32_host_tuning();
+    vphone_crash_setup();
     SetConsoleCtrlHandler(qemu_ctrl_handler, TRUE);
     timeGetDevCaps(&mm_tc, sizeof(mm_tc));
     timeBeginPeriod(mm_tc.wPeriodMin);
