@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/vphone-ev.h"
 #include "monitor/monitor.h"
 #include "qemu/coroutine-tls.h"
 #include "qapi/error.h"
@@ -459,10 +460,49 @@ void qemu_process_cpu_events_common(CPUState *cpu)
     process_queued_cpu_work(cpu);
 }
 
+/*
+ * vphone-linux (VPHONE_HALT_POLL_US=<microseconds>, 0 = off): a vCPU with nothing to do looks
+ * for work this long before its thread sleeps. iOS threads hand work to each other thousands
+ * of times a second; a sleeping host thread takes tens of microseconds to wake (longer from a
+ * deep idle state of the core), and that delay is in every such hand-over.
+ */
+static int64_t vphone_halt_poll_ns(void)
+{
+    static int64_t ns = -1;
+
+    if (unlikely(ns < 0)) {
+        const char *e = getenv("VPHONE_HALT_POLL_US");
+        ns = (e && *e ? MIN(MAX(atoi(e), 0), 5000) : 0) * 1000ll;
+    }
+    return ns;
+}
+
 void qemu_process_cpu_events(CPUState *cpu)
 {
+    int64_t poll = vphone_halt_poll_ns();
+
     qatomic_set(&cpu->exit_request, false);
     while (cpu_thread_is_idle(cpu)) {
+        if (poll && !cpu_is_stopped(cpu)) {
+            int64_t end = get_clock() + poll;
+            bool work = false;
+
+            bql_unlock();
+            do {
+                for (int i = 0; i < 32; i++) {
+                    cpu_relax();
+                }
+                work = !cpu_thread_is_idle(cpu);
+            } while (!work && get_clock() < end);
+            bql_lock();
+            vphone_ev(VEV_FILLX + 50 + work);
+            if (work) {
+                continue;
+            }
+            if (!cpu_thread_is_idle(cpu)) {
+                break;
+            }
+        }
         qemu_cond_wait(cpu->halt_cond, &bql);
     }
 
