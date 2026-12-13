@@ -596,6 +596,74 @@ static size_t tcg_n_regions(size_t tb_size, unsigned max_threads)
    ? DEFAULT_CODE_GEN_BUFFER_SIZE_1 : MAX_CODE_GEN_BUFFER_SIZE)
 
 #if defined(_WIN32)
+/*
+ * VPHONE_LARGE_PAGES=1 asks for the code buffer in large pages (2 MiB on x86-64), so that the
+ * processor needs far fewer address-translation entries to run translated code. Windows gives
+ * large pages only to an account with the "Lock pages in memory" right, takes the whole buffer
+ * from physical memory at once and never pages it out, and may fail when free memory is
+ * fragmented. Every failure falls back to the ordinary buffer; the outcome is written to stderr
+ * (qemu.err.log) so a run can be checked. A buffer in large pages has no guard pages: the
+ * protection of a part of it cannot be changed.
+ */
+static bool code_gen_buffer_large_pages;
+
+static void *alloc_code_gen_buffer_large_pages(size_t size)
+{
+    const char *env = getenv("VPHONE_LARGE_PAGES");
+    SIZE_T minimum;
+    HANDLE token = NULL;
+    TOKEN_PRIVILEGES tp;
+    void *buf = NULL;
+
+    if (env == NULL || strcmp(env, "1") != 0) {
+        return NULL;
+    }
+    minimum = GetLargePageMinimum();
+    if (minimum == 0 || size % minimum != 0) {
+        fprintf(stderr, "vphone: large pages not used: buffer of %zu bytes is not a multiple "
+                "of the large page size (%zu)\n", size, (size_t)minimum);
+        return NULL;
+    }
+    if (!OpenProcessToken(GetCurrentProcess(),
+                          TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        fprintf(stderr, "vphone: large pages not used: OpenProcessToken failed (%lu)\n",
+                GetLastError());
+        return NULL;
+    }
+    memset(&tp, 0, sizeof(tp));
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (!LookupPrivilegeValueA(NULL, SE_LOCK_MEMORY_NAME, &tp.Privileges[0].Luid)) {
+        fprintf(stderr, "vphone: large pages not used: LookupPrivilegeValue failed (%lu)\n",
+                GetLastError());
+    } else {
+        SetLastError(ERROR_SUCCESS);
+        /* TRUE with ERROR_NOT_ALL_ASSIGNED means the account does not hold the right. */
+        if (!AdjustTokenPrivileges(token, FALSE, &tp, 0, NULL, NULL) ||
+            GetLastError() != ERROR_SUCCESS) {
+            fprintf(stderr, "vphone: large pages not used: this account does not have the "
+                    "\"Lock pages in memory\" right (%lu)\n", GetLastError());
+        } else {
+            buf = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+                               PAGE_EXECUTE_READWRITE);
+            if (buf == NULL) {
+                fprintf(stderr, "vphone: large pages not used: VirtualAlloc of %zu bytes "
+                        "failed (%lu)\n", size, GetLastError());
+            } else {
+                code_gen_buffer_large_pages = true;
+                fprintf(stderr, "vphone: code buffer of %zu bytes in large pages (%zu each), "
+                        "held in physical memory and without guard pages\n",
+                        size, (size_t)minimum);
+            }
+            /* Leave the right as it was found: enabled only while the buffer was taken. */
+            tp.Privileges[0].Attributes = 0;
+            AdjustTokenPrivileges(token, FALSE, &tp, 0, NULL, NULL);
+        }
+    }
+    CloseHandle(token);
+    return buf;
+}
+
 static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
 {
     void *buf;
@@ -605,8 +673,11 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
         return -1;
     }
 
-    buf = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT,
-                             PAGE_EXECUTE_READWRITE);
+    buf = alloc_code_gen_buffer_large_pages(size);
+    if (buf == NULL) {
+        buf = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT,
+                           PAGE_EXECUTE_READWRITE);
+    }
     if (buf == NULL) {
         error_setg_win32(errp, GetLastError(),
                          "allocate %zu bytes for jit buffer", size);
@@ -880,6 +951,15 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_threads)
      * Work with the page protections set up with the initial mapping.
      */
     need_prot = PROT_READ | PROT_WRITE;
+    /*
+     * The protection of a part of a buffer in large pages cannot be changed, so such a buffer
+     * has no guard pages; it is asked for on Windows alone, by VPHONE_LARGE_PAGES.
+     */
+#ifdef _WIN32
+    const bool guard_pages = !code_gen_buffer_large_pages;
+#else
+    const bool guard_pages = true;
+#endif
 #ifndef CONFIG_TCG_INTERPRETER
     if (tcg_splitwx_diff == 0) {
         need_prot |= host_prot_read_exec();
@@ -908,7 +988,7 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_threads)
                                  "mprotect of jit buffer");
             }
         }
-        if (have_prot != 0) {
+        if (have_prot != 0 && guard_pages) {
             /* Guard pages are nice for bug detection but are not essential. */
             (void)qemu_mprotect_none(end, page_size);
         }
