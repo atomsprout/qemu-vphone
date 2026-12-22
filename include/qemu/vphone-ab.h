@@ -3,12 +3,15 @@
  * VPHONE_AB_FILE=<path>: a thread reads the file twice a second; when its first character
  * changes ('0' or '1'), vphone_ab_arm takes that value, every translation is flushed and
  * every vCPU's TLB with it, so code paths that test vphone_ab_arm at translation or run time
- * switch for the whole guest. VPHONE_AB=<0|1> sets the starting arm. Off (arm 0, no thread)
+ * switch for the whole guest. "1 <features>" in the file also names the features, in place of
+ * VPHONE_AB_WHAT, so one run can compare several. VPHONE_AB=<0|1> sets the starting arm. Off (arm 0, no thread)
  * without VPHONE_AB_FILE. VPHONE_AB_WHAT=<feature> names the code path arm 1 switches
  * (vphone_ab()); a comma-separated list names several: asid_ng_off (cputlb.c: full flush on
  * an ASID switch, as before), tb_recycle (tb-maint.c), and the translator's ret_prefetch_off,
  * xpage_off, ras_off, ibc_off (target/arm/tcg/translate-a64.c: VPHONE_RET_PREFETCH,
- * VPHONE_XPAGE_LINKS, VPHONE_RAS, VPHONE_IBC off).
+ * VPHONE_XPAGE_LINKS, VPHONE_RAS, VPHONE_IBC off), long_tb_off and long_tb_1 (VPHONE_LONG_TB 0 and 1),
+ * jc_fold_off (tb-hash.h: the jump cache's slot without the folded address bits) and jc_large_off
+ * (cputlb.c: a page flush that empties the TLB for a large page leaves the jump cache).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

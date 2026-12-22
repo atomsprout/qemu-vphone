@@ -21,34 +21,44 @@ static void vab_tlb_flush(CPUState *cpu, run_on_cpu_data d)
 
 static void *vab_thread(void *opaque)
 {
+    g_autofree char *last = NULL;
+
     for (;;) {
-        char c = 0;
+        char line[256] = "";
         FILE *f;
+        CPUState *cpu;
+        struct timespec ts;
+        size_t n;
 
         g_usleep(500 * 1000);
         f = fopen(vab_file, "r");
         if (!f) {
             continue;
         }
-        if (fread(&c, 1, 1, f) != 1) {
-            c = 0;
-        }
+        n = fread(line, 1, sizeof(line) - 1, f);
         fclose(f);
-        if ((c == '0' || c == '1') && c - '0' != qatomic_read(&vphone_ab_arm)) {
-            CPUState *cpu;
-            struct timespec ts;
-
-            qatomic_set(&vphone_ab_arm, c - '0');
-            if (first_cpu) {
-                queue_tb_flush(first_cpu);
-                CPU_FOREACH(cpu) {
-                    async_run_on_cpu(cpu, vab_tlb_flush, RUN_ON_CPU_NULL);
-                }
-            }
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            fprintf(stderr, "vphone-ab arm=%d t=%ld.%03ld\n", c - '0', (long)ts.tv_sec,
-                    ts.tv_nsec / 1000000);
+        line[n] = 0;
+        g_strchomp(line);
+        if ((line[0] != '0' && line[0] != '1') || (line[1] && line[1] != ' ') ||
+            !g_strcmp0(line, last)) {
+            continue;
         }
+        g_free(last);
+        last = g_strdup(line);
+        if (line[1]) {
+            /* never freed: a vCPU may be reading the old one */
+            qatomic_set(&vphone_ab_what, g_strdup(g_strstrip(line + 1)));
+        }
+        qatomic_set(&vphone_ab_arm, last[0] - '0');
+        if (first_cpu) {
+            queue_tb_flush(first_cpu);
+            CPU_FOREACH(cpu) {
+                async_run_on_cpu(cpu, vab_tlb_flush, RUN_ON_CPU_NULL);
+            }
+        }
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        fprintf(stderr, "vphone-ab arm=%d what=%s t=%ld.%03ld\n", vphone_ab_arm,
+                vphone_ab_what ? vphone_ab_what : "", (long)ts.tv_sec, ts.tv_nsec / 1000000);
     }
     return NULL;
 }
