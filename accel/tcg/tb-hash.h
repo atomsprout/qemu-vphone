@@ -24,6 +24,7 @@
 #include "exec/target_page.h"
 #include "exec/translation-block.h"
 #include "qemu/xxhash.h"
+#include "qemu/vphone-ab.h"
 #include "tb-jmp-cache.h"
 
 #ifdef CONFIG_SOFTMMU
@@ -40,6 +41,11 @@
    missed on a slot of another pc and went to the hash table).  */
 #define TB_JMP_PAGE_BITS 8
 #define TB_JMP_INSN_SHIFT 2
+/* vphone-linux: a 16 KiB page has 4096 instructions for its 256 slots, so
+   two that are 1 KiB apart shared a slot. The next address bits are folded
+   in (as FastQVM does): still one to one within each KiB, and equal offsets
+   in different KiB land apart. */
+#define TB_JMP_FOLD_SHIFT (TB_JMP_INSN_SHIFT + TB_JMP_PAGE_BITS / 2)
 #define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
 QEMU_BUILD_BUG_ON(TB_JMP_PAGE_BITS != TB_JMP_BUCKET_SHIFT);
 #define TB_JMP_ADDR_MASK (TB_JMP_PAGE_SIZE - 1)
@@ -54,8 +60,12 @@ static inline unsigned int tb_jmp_cache_hash_page(vaddr pc)
 
 static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
 {
-    return tb_jmp_cache_hash_page(pc) |
-           ((pc >> TB_JMP_INSN_SHIFT) & TB_JMP_ADDR_MASK);
+    vaddr slot = pc >> TB_JMP_INSN_SHIFT;
+
+    if (likely(!vphone_ab("jc_fold_off"))) {
+        slot ^= pc >> TB_JMP_FOLD_SHIFT;
+    }
+    return tb_jmp_cache_hash_page(pc) | (slot & TB_JMP_ADDR_MASK);
 }
 
 #else

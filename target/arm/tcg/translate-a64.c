@@ -762,6 +762,19 @@ static void vphone_gen_lookup_stat(DisasContext *s, int reason)
  * updated pc, not a constant: A64 TBs are CF_PCREL, run at any virtual
  * address that maps their code.
  */
+/* The low part of tb_jmp_cache_hash_func(@pc). */
+static void vphone_gen_jc_slot(TCGv_i64 h, TCGv_i64 pc)
+{
+    tcg_gen_shri_i64(h, pc, TB_JMP_INSN_SHIFT);
+    if (!vphone_ab("jc_fold_off")) {
+        TCGv_i64 fold = tcg_temp_new_i64();
+
+        tcg_gen_shri_i64(fold, pc, TB_JMP_FOLD_SHIFT);
+        tcg_gen_xor_i64(h, h, fold);
+    }
+    tcg_gen_andi_i64(h, h, TB_JMP_ADDR_MASK);
+}
+
 /* VPHONE_RET_PREFETCH=1: at a call, prefetch the return address's jump cache entry. */
 static void vphone_gen_prefetch_ret(DisasContext *s, TCGv_i64 lr)
 {
@@ -791,8 +804,7 @@ static void vphone_gen_prefetch_ret(DisasContext *s, TCGv_i64 lr)
         tcg_gen_xor_i64(t, t, lr);
         tcg_gen_shri_i64(t, t, sh);
         tcg_gen_andi_i64(t, t, TB_JMP_PAGE_MASK);
-        tcg_gen_shri_i64(h, lr, TB_JMP_INSN_SHIFT);
-        tcg_gen_andi_i64(h, h, TB_JMP_ADDR_MASK);
+        vphone_gen_jc_slot(h, lr);
         tcg_gen_or_i64(h, h, t);
         tcg_gen_muli_i64(h, h, sizeof(((CPUJumpCache *)0)->array[0]));
         tcg_gen_ld_ptr(jc, tcg_env,
@@ -1201,8 +1213,7 @@ static void vphone_gen_lookup_and_goto(DisasContext *s)
     tcg_gen_xor_i64(t, t, cpu_pc);
     tcg_gen_shri_i64(t, t, sh);
     tcg_gen_andi_i64(t, t, TB_JMP_PAGE_MASK);
-    tcg_gen_shri_i64(h, cpu_pc, TB_JMP_INSN_SHIFT);
-    tcg_gen_andi_i64(h, h, TB_JMP_ADDR_MASK);
+    vphone_gen_jc_slot(h, cpu_pc);
     tcg_gen_or_i64(h, h, t);
     tcg_gen_muli_i64(h, h, sizeof(((CPUJumpCache *)0)->array[0]));
     jc = tcg_temp_new_ptr();
@@ -2447,7 +2458,7 @@ static int vphone_long_tb(DisasContext *s)
         (tb_cflags(s->base.tb) & (CF_USE_ICOUNT | CF_NO_GOTO_TB | CF_COUNT_MASK))) {
         return 0;
     }
-    return max;
+    return vphone_ab("long_tb_1") ? 1 : max;
 }
 
 /* A conditional branch to pc_curr + @diff: may the TB go on after it? */
