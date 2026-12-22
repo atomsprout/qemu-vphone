@@ -818,7 +818,8 @@ static inline void tlb_flush_vtlb_page_locked(CPUState *cpu, int mmu_idx,
     tlb_flush_vtlb_page_mask_locked(cpu, mmu_idx, page, -1);
 }
 
-static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+/* Returns whether a large page made it empty the whole index. */
+static bool tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
 {
     vaddr lp_addr = cpu->neg.tlb.d[midx].large_page_addr;
     vaddr lp_mask = cpu->neg.tlb.d[midx].large_page_mask;
@@ -830,12 +831,13 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
                   midx, lp_addr, lp_mask);
         vphone_ev(VEV_PAGE_FULL_LARGE);
         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
-    } else {
-        if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
-            tlb_n_used_entries_dec(cpu, midx);
-        }
-        tlb_flush_vtlb_page_locked(cpu, midx, page);
+        return true;
     }
+    if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
+        tlb_n_used_entries_dec(cpu, midx);
+    }
+    tlb_flush_vtlb_page_locked(cpu, midx, page);
+    return false;
 }
 
 /**
@@ -852,6 +854,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
                                              MMUIdxMap idxmap)
 {
     int mmu_idx;
+    bool large = false;
 
     assert_cpu_is_self(cpu);
 
@@ -860,10 +863,20 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         if ((idxmap >> mmu_idx) & 1) {
-            tlb_flush_page_locked(cpu, mmu_idx, addr);
+            large |= tlb_flush_page_locked(cpu, mmu_idx, addr);
         }
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+
+    /*
+     * The flush may have been for a large page, whose other parts have jump
+     * cache entries too (QEMU's "Fix jump cache flush after large page
+     * flush"): put the whole cache in doubt.
+     */
+    if (large && !vphone_ab("jc_large_off")) {
+        tcg_stale_jmp_cache(cpu);
+        return;
+    }
 
     /*
      * Discard jump cache entries for any tb which might potentially
@@ -1053,7 +1066,8 @@ static bool tlb_flush_range_by_log_locked(CPUState *cpu, int midx, vaddr addr,
     return true;
 }
 
-static void tlb_flush_range_locked(CPUState *cpu, int midx,
+/* Returns whether a large page made it empty the whole index. */
+static bool tlb_flush_range_locked(CPUState *cpu, int midx,
                                    vaddr addr, vaddr len,
                                    unsigned bits)
 {
@@ -1094,11 +1108,11 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
                   midx, addr, mask, len);
         if (mask >= f->mask &&
             tlb_flush_range_by_log_locked(cpu, midx, addr, len, mask)) {
-            return;
+            return false;
         }
         vphone_ev(VEV_RANGE_FULL_SIZE);
         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
-        return;
+        return false;
     }
 
     /*
@@ -1112,7 +1126,7 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
                   midx, d->large_page_addr, d->large_page_mask);
         vphone_ev(VEV_RANGE_FULL_LARGE);
         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
-        return;
+        return true;
     }
 
     for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
@@ -1124,6 +1138,7 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
         }
         tlb_flush_vtlb_page_mask_locked(cpu, midx, page, mask);
     }
+    return false;
 }
 
 typedef struct {
@@ -1137,6 +1152,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
                                               TLBFlushRangeData d)
 {
     int mmu_idx;
+    bool large = false;
 
     assert_cpu_is_self(cpu);
 
@@ -1146,7 +1162,8 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         if ((d.idxmap >> mmu_idx) & 1) {
-            tlb_flush_range_locked(cpu, mmu_idx, d.addr, d.len, d.bits);
+            large |= tlb_flush_range_locked(cpu, mmu_idx, d.addr, d.len,
+                                            d.bits);
         }
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
@@ -1166,7 +1183,8 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
         const char *e = getenv("VPHONE_JC_RANGE_PAGES");
         range_pages = e && *e ? MAX(strtoull(e, NULL, 0), 1) : TB_JMP_BUCKETS;
     }
-    if (d.len >= TARGET_PAGE_SIZE * MIN(range_pages, 2 * TB_JMP_PAGE_SIZE)) {
+    if ((large && !vphone_ab("jc_large_off")) ||
+        d.len >= TARGET_PAGE_SIZE * MIN(range_pages, 2 * TB_JMP_PAGE_SIZE)) {
         tcg_stale_jmp_cache(cpu);
         return;
     }
@@ -1762,12 +1780,13 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
             copy_tlb_helper_locked(&tmptlb, tlb);
             copy_tlb_helper_locked(tlb, vtlb);
             copy_tlb_helper_locked(vtlb, &tmptlb);
-            qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
             CPUTLBEntryFull *f1 = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
             CPUTLBEntryFull *f2 = &cpu->neg.tlb.d[mmu_idx].vfulltlb[vidx];
             CPUTLBEntryFull tmpf;
             tmpf = *f1; *f1 = *f2; *f2 = tmpf;
+            qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+
             /* vphone-linux: a non-global entry now in @index must be named. */
             if (f1->vphone_ng) {
                 CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
