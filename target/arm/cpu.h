@@ -1255,7 +1255,7 @@ struct ArchCPU {
     /* The last address parameters of the EL1&0 regime (aa64_va_parameters()). */
     struct {
         uint64_t tcr;
-        uint64_t param;
+        uint64_t param[4]; /* an ARMVAParameters, larger with Windows bitfields */
         bool valid;
     } va_params[8];
 };

@@ -9765,12 +9765,12 @@ ARMVAParameters aa64_va_parameters(CPUARMState *env, uint64_t va,
     slot = extract64(va, 55, 1) | regime_is_user(env, mmu_idx) << 1 | data << 2;
     if (unlikely(!cpu->va_params[slot].valid || cpu->va_params[slot].tcr != tcr)) {
         param = aa64_va_parameters_decode(env, va, mmu_idx, data, el1_is_aa32);
-        memcpy(&cpu->va_params[slot].param, &param, sizeof(param));
+        memcpy(cpu->va_params[slot].param, &param, sizeof(param));
         cpu->va_params[slot].tcr = tcr;
         cpu->va_params[slot].valid = true;
         return param;
     }
-    memcpy(&param, &cpu->va_params[slot].param, sizeof(param));
+    memcpy(&param, cpu->va_params[slot].param, sizeof(param));
     return param;
 }
 
