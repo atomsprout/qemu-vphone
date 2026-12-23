@@ -1814,7 +1814,7 @@ static bool walk_cache_usable(CPUARMState *env, S1Translate *ptw,
                               BIT_ULL(ARM_FEATURE_M))) &&
            /* One probe vouches for one target page. */
            table_mask <= ~TARGET_PAGE_MASK &&
-           !vphone_ab("walk_off");
+           !vphone_ab_walk_off;
 }
 
 /* The set for @prefix and @ttbr; true with *@way a hit, or false with *@way the one to fill. */

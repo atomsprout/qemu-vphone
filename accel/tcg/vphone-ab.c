@@ -13,6 +13,16 @@
 int vphone_ab_arm;
 const char *vphone_ab_what;
 static char *vab_file;
+bool vphone_ab_jc_fold_off, vphone_ab_jc_large_off, vphone_ab_walk_off,
+     vphone_ab_asid_ng_off;
+
+static void vab_run_time_features(void)
+{
+    qatomic_set(&vphone_ab_jc_fold_off, vphone_ab("jc_fold_off"));
+    qatomic_set(&vphone_ab_jc_large_off, vphone_ab("jc_large_off"));
+    qatomic_set(&vphone_ab_walk_off, vphone_ab("walk_off"));
+    qatomic_set(&vphone_ab_asid_ng_off, vphone_ab("asid_ng_off"));
+}
 
 static void vab_tlb_flush(CPUState *cpu, run_on_cpu_data d)
 {
@@ -50,6 +60,7 @@ static void *vab_thread(void *opaque)
             qatomic_set(&vphone_ab_what, g_strdup(g_strstrip(line + 1)));
         }
         qatomic_set(&vphone_ab_arm, last[0] - '0');
+        vab_run_time_features();
         if (first_cpu) {
             queue_tb_flush(first_cpu);
             CPU_FOREACH(cpu) {
@@ -71,6 +82,7 @@ static void __attribute__((constructor)) vab_init(void)
 
     vphone_ab_arm = a && *a == '1';
     vphone_ab_what = getenv("VPHONE_AB_WHAT");
+    vab_run_time_features();
     if (!e || !*e) {
         return;
     }

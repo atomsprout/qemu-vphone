@@ -62,7 +62,7 @@ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
 {
     vaddr slot = pc >> TB_JMP_INSN_SHIFT;
 
-    if (likely(!vphone_ab("jc_fold_off"))) {
+    if (likely(!vphone_ab_jc_fold_off)) {
         slot ^= pc >> TB_JMP_FOLD_SHIFT;
     }
     return tb_jmp_cache_hash_page(pc) | (slot & TB_JMP_ADDR_MASK);

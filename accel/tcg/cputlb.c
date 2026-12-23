@@ -508,7 +508,7 @@ void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid, MMUIdxMap ng_map,
 
     vphone_ev(VEV_FLUSH_ASID);
     assert_cpu_is_self(cpu);
-    if (!vphone_asid_ng_on() || vphone_ab("asid_ng_off")) {
+    if (!vphone_asid_ng_on() || vphone_ab_asid_ng_off) {
         tlb_flush_mmuidx_work(cpu, ALL_MMUIDX_BITS, asid);
         return;
     }
@@ -884,7 +884,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
      * cache entries too (QEMU's "Fix jump cache flush after large page
      * flush"): put the whole cache in doubt.
      */
-    if (large && !vphone_ab("jc_large_off")) {
+    if (large && !vphone_ab_jc_large_off) {
         tcg_stale_jmp_cache(cpu);
         return;
     }
@@ -1201,7 +1201,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
         const char *e = getenv("VPHONE_JC_RANGE_PAGES");
         range_pages = e && *e ? MAX(strtoull(e, NULL, 0), 1) : TB_JMP_BUCKETS;
     }
-    if ((large && !vphone_ab("jc_large_off")) ||
+    if ((large && !vphone_ab_jc_large_off) ||
         d.len >= TARGET_PAGE_SIZE * MIN(range_pages, 2 * TB_JMP_PAGE_SIZE)) {
         tcg_stale_jmp_cache(cpu);
         return;

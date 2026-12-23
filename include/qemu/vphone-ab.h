@@ -22,6 +22,14 @@
 extern int vphone_ab_arm;
 extern const char *vphone_ab_what;
 
+/*
+ * Features tested where code runs, not where it is translated: their state is
+ * worked out when the switch changes. Comparing names there cost so much that
+ * arms naming more features measured slower than they were.
+ */
+extern bool vphone_ab_jc_fold_off, vphone_ab_jc_large_off, vphone_ab_walk_off,
+            vphone_ab_asid_ng_off;
+
 /* Arm 1, and VPHONE_AB_WHAT names @feature: the code path under test is switched. */
 static inline bool vphone_ab(const char *feature)
 {
