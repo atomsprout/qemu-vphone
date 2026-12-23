@@ -9600,9 +9600,9 @@ static ARMGranuleSize sanitize_gran_size(ARMCPU *cpu, ARMGranuleSize gran,
     return Gran64K;
 }
 
-ARMVAParameters aa64_va_parameters(CPUARMState *env, uint64_t va,
-                                   ARMMMUIdx mmu_idx, bool data,
-                                   bool el1_is_aa32)
+static ARMVAParameters aa64_va_parameters_decode(CPUARMState *env, uint64_t va,
+                                                 ARMMMUIdx mmu_idx, bool data,
+                                                 bool el1_is_aa32)
 {
     uint64_t tcr = regime_tcr(env, mmu_idx);
     bool epd, hpd, tsz_oob, ds, ha, hd;
@@ -9739,6 +9739,39 @@ ARMVAParameters aa64_va_parameters(CPUARMState *env, uint64_t va,
         .hd = ha && hd,
         .gran = gran,
     };
+}
+
+ARMVAParameters aa64_va_parameters(CPUARMState *env, uint64_t va,
+                                   ARMMMUIdx mmu_idx, bool data,
+                                   bool el1_is_aa32)
+{
+    ARMCPU *cpu = env_archcpu(env);
+    ARMVAParameters param;
+    uint64_t tcr;
+    unsigned slot;
+
+    /*
+     * vphone-linux: where EL1 is the highest level, the parameters of its
+     * regime depend on TCR_EL1, the half of the address, whether the access is
+     * EL0's and whether it is for data; keep the last of each.
+     */
+    if ((env->features & (BIT_ULL(ARM_FEATURE_EL2) | BIT_ULL(ARM_FEATURE_EL3) |
+                          BIT_ULL(ARM_FEATURE_M))) ||
+        regime_is_stage2(mmu_idx) || regime_el(env, mmu_idx) != 1) {
+        return aa64_va_parameters_decode(env, va, mmu_idx, data, el1_is_aa32);
+    }
+    QEMU_BUILD_BUG_ON(sizeof(param) > sizeof(cpu->va_params[0].param));
+    tcr = env->cp15.tcr_el[1];
+    slot = extract64(va, 55, 1) | regime_is_user(env, mmu_idx) << 1 | data << 2;
+    if (unlikely(!cpu->va_params[slot].valid || cpu->va_params[slot].tcr != tcr)) {
+        param = aa64_va_parameters_decode(env, va, mmu_idx, data, el1_is_aa32);
+        memcpy(&cpu->va_params[slot].param, &param, sizeof(param));
+        cpu->va_params[slot].tcr = tcr;
+        cpu->va_params[slot].valid = true;
+        return param;
+    }
+    memcpy(&param, &cpu->va_params[slot].param, sizeof(param));
+    return param;
 }
 
 
