@@ -983,6 +983,21 @@ typedef struct {
         i_->idregs[REG ## _EL1_IDX];                                    \
     })
 
+#define ARM_WALK_CACHE_SETS 64
+
+/* A level 3 table: where TTBR @ttbr with TCR @tcr leads for the addresses @prefix. */
+typedef struct ARMWalkCacheEntry {
+    uint64_t gen;       /* CPUState::tlb_walk_gen when the walk began */
+    uint64_t prefix;    /* address bits [55:0] above the table's reach */
+    uint64_t ttbr;
+    uint64_t tcr;
+    hwaddr phys;
+    uint8_t *host;      /* NULL: no entry */
+    uint8_t attrs;      /* the upper levels' table attributes */
+    bool rw;
+    bool be;
+} ARMWalkCacheEntry;
+
 /**
  * ARMCPU:
  * @env: #CPUARMState
@@ -1230,6 +1245,19 @@ struct ArchCPU {
     /* Apple PAC boot diversifier */
     uint64_t m_key_lo;
     uint64_t m_key_hi;
+
+    /*
+     * vphone-linux: the last level tables the page walks of the EL1&0 regime
+     * found (ptw.c, VPHONE_WALK_CACHE). No guest state.
+     */
+    ARMWalkCacheEntry walk_cache[ARM_WALK_CACHE_SETS][2];
+    uint8_t walk_cache_next[ARM_WALK_CACHE_SETS];
+    /* The last address parameters of the EL1&0 regime (aa64_va_parameters()). */
+    struct {
+        uint64_t tcr;
+        uint64_t param;
+        bool valid;
+    } va_params[8];
 };
 
 typedef struct ARMCPUInfo {

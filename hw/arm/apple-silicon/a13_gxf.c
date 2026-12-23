@@ -35,7 +35,7 @@
 #define gxf_tlb_flush(cs) \
     do { if (tcg_enabled()) { tlb_flush(cs); } } while (0)
 #define gxf_tlb_flush_by_mmuidx(cs, idxmap) \
-    do { if (tcg_enabled()) { tlb_flush_by_mmuidx(cs, idxmap); } } while (0)
+    do { if (tcg_enabled()) { tlb_flush_perms_by_mmuidx(cs, idxmap); } } while (0)
 
 static CPAccessResult access_gxf(CPUARMState *env, const ARMCPRegInfo *ri,
                                  bool isread)

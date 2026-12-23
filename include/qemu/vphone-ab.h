@@ -11,7 +11,8 @@
  * xpage_off, ras_off, ibc_off (target/arm/tcg/translate-a64.c: VPHONE_RET_PREFETCH,
  * VPHONE_XPAGE_LINKS, VPHONE_RAS, VPHONE_IBC off), long_tb_off and long_tb_1 (VPHONE_LONG_TB 0 and 1),
  * jc_fold_off (tb-hash.h: the jump cache's slot without the folded address bits) and jc_large_off
- * (cputlb.c: a page flush that empties the TLB for a large page leaves the jump cache).
+ * (cputlb.c: a page flush that empties the TLB for a large page leaves the jump cache), walk_off
+ * (target/arm/ptw.c: VPHONE_WALK_CACHE off).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

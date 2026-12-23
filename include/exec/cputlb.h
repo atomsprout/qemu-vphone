@@ -143,6 +143,17 @@ void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid, MMUIdxMap ng_map,
                            MMUIdxMap keep_map);
 
 /**
+ * tlb_flush_perms_by_mmuidx:
+ * @cpu: CPU whose TLB should be flushed (the current one)
+ * @idxmap: bitmap of MMU indexes to flush
+ *
+ * tlb_flush_by_mmuidx() for a change of what the CPU makes of the same page
+ * tables, such as their permissions (vphone-linux): cached page table walks
+ * (CPUState::tlb_walk_gen) stay.
+ */
+void tlb_flush_perms_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap);
+
+/**
  * tlb_flush_all_cpus_synced:
  * @cpu: src CPU of the flush
  *
@@ -254,6 +265,9 @@ static inline void tlb_flush(CPUState *cpu)
 }
 static inline void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid,
                                          MMUIdxMap ng_map, MMUIdxMap keep_map)
+{
+}
+static inline void tlb_flush_perms_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
 {
 }
 static inline void tlb_flush_all_cpus_synced(CPUState *src_cpu)

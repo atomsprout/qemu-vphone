@@ -435,7 +435,16 @@ static void tlb_flush_mmuidx_work(CPUState *cpu, MMUIdxMap asked, int64_t asid)
 
 static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 {
+    cpu->tlb_walk_gen[0]++;
+    cpu->tlb_walk_gen[1]++;
     tlb_flush_mmuidx_work(cpu, data.host_int, -1);
+}
+
+void tlb_flush_perms_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
+{
+    vphone_ev(VEV_FLUSH_MMUIDX);
+    vphone_ev(is_power_of_2(idxmap) ? VEV_FLUSHIDX_ONE : VEV_FLUSHIDX_OTHER);
+    tlb_flush_mmuidx_work(cpu, idxmap, -1);
 }
 
 /*
@@ -858,6 +867,8 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
 
     assert_cpu_is_self(cpu);
 
+    cpu->tlb_walk_gen[extract64(addr, 55, 1)]++;
+
     tlb_debug("page addr: %016" VADDR_PRIx " mmu_map:0x%x\n", addr, idxmap);
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
@@ -1155,6 +1166,13 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
     bool large = false;
 
     assert_cpu_is_self(cpu);
+
+    if (d.len && !((d.addr ^ (d.addr + d.len - 1)) & (1ull << 55))) {
+        cpu->tlb_walk_gen[extract64(d.addr, 55, 1)]++;
+    } else {
+        cpu->tlb_walk_gen[0]++;
+        cpu->tlb_walk_gen[1]++;
+    }
 
     tlb_debug("range: %016" VADDR_PRIx "/%u+%016" VADDR_PRIx " mmu_map:0x%x\n",
               d.addr, d.bits, d.len, d.idxmap);

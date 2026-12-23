@@ -579,6 +579,14 @@ struct CPUState {
     GArray *iommu_notifiers;
 
     /*
+     * vphone-linux: counts the flushes that may follow a change of page tables,
+     * by bit 55 of the address (both for a flush of a whole MMU index). A cache
+     * of page table walks is good while its half's count stands. Changed by
+     * this CPU only.
+     */
+    uint64_t tlb_walk_gen[2];
+
+    /*
      * MUST BE LAST in order to minimize the displacement to CPUArchState.
      */
     char neg_align[-sizeof(CPUNegativeOffsetState) % 16] QEMU_ALIGNED(16);

@@ -12,6 +12,7 @@
 #include "qemu/main-loop.h"
 #include "exec/page-protection.h"
 #include "exec/target_page.h"
+#include "qemu/vphone-ab.h"
 #include "exec/tlb-flags.h"
 #include "accel/tcg/probe.h"
 #include "cpu.h"
@@ -1781,6 +1782,65 @@ static bool nv_nv1_enabled(CPUARMState *env, S1Translate *ptw)
     return (hcr & (HCR_NV | HCR_NV1)) == (HCR_NV | HCR_NV1);
 }
 
+/*
+ * vphone-linux: a cache of page table walks (VPHONE_WALK_CACHE=0 turns it off),
+ * after FastQVM's (github.com/Kuddev/fastqvm). A TLB miss in the EL1&0 regime
+ * read each level's descriptor through a softmmu probe of its own. The level 3
+ * table is the same for 32 MiB of addresses with 16 KiB pages, so remember it
+ * and read only the last descriptor, which is always read again, as are its
+ * checks, permissions and updates.
+ *
+ * Every TLBI and every change of the walk's registers but TTBR flushes this
+ * CPU's softmmu TLB, in the CPU itself and in order, and with it ends the
+ * entries (CPUState::tlb_walk_gen), as does a change of the memory map, which
+ * the host pointers depend on. The key has the whole TTBR (table and ASID), so
+ * the entries outlive a switch of address space.
+ *
+ * Only where EL1 is the highest level: no stage 2, one security state.
+ */
+static bool walk_cache_usable(CPUARMState *env, S1Translate *ptw,
+                              hwaddr table_mask)
+{
+    static int on = -1;
+
+    if (unlikely(on < 0)) {
+        const char *e = getenv("VPHONE_WALK_CACHE");
+        on = !(e && *e && atoi(e) == 0);
+    }
+    return on && !ptw->in_debug && !ptw->in_at &&
+           ptw->in_ptw_idx == ARMMMUIdx_Phys_NS &&
+           ptw->in_space == ARMSS_NonSecure &&
+           !(env->features & (BIT_ULL(ARM_FEATURE_EL2) | BIT_ULL(ARM_FEATURE_EL3) |
+                              BIT_ULL(ARM_FEATURE_M))) &&
+           /* One probe vouches for one target page. */
+           table_mask <= ~TARGET_PAGE_MASK &&
+           !vphone_ab("walk_off");
+}
+
+/* The set for @prefix and @ttbr; true with *@way a hit, or false with *@way the one to fill. */
+static bool walk_cache_lookup(ARMCPU *cpu, uint64_t gen, uint64_t prefix,
+                              uint64_t ttbr, uint64_t tcr,
+                              ARMWalkCacheEntry **way)
+{
+    unsigned set = (prefix ^ (prefix >> 6) ^ (ttbr >> 14) ^ (ttbr >> 48)) %
+                   ARM_WALK_CACHE_SETS;
+    unsigned next = cpu->walk_cache_next[set];
+
+    for (int i = 0; i < 2; i++) {
+        ARMWalkCacheEntry *e = &cpu->walk_cache[set][next ^ 1 ^ i];
+
+        if (e->prefix == prefix && e->ttbr == ttbr && e->gen == gen &&
+            e->tcr == tcr && e->host) {
+            cpu->walk_cache_next[set] = next ^ i;
+            *way = e;
+            return true;
+        }
+    }
+    cpu->walk_cache_next[set] = next ^ 1;
+    *way = &cpu->walk_cache[set][next];
+    return false;
+}
+
 /**
  * get_phys_addr_lpae: perform one stage of page table walk, LPAE format
  *
@@ -1822,6 +1882,8 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
     uint64_t descriptor, new_descriptor;
     ARMSecuritySpace out_space;
     bool device;
+    ARMWalkCacheEntry *walk = NULL;
+    uint64_t walk_gen = 0, walk_prefix = 0;
 
     /* TODO: This code does not support shareability levels. */
     if (aarch64) {
@@ -1985,6 +2047,25 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
     descaddrmask &= ~indexmask_grainsize;
     tableattrs = 0;
 
+    if (aarch64 && level < 3 && walk_cache_usable(env, ptw, indexmask_grainsize)) {
+        walk_gen = env_cpu(env)->tlb_walk_gen[extract64(address, 55, 1)];
+        walk_prefix = extract64(address, 0, 56) >> (2 * stride + 3);
+        if (walk_cache_lookup(cpu, walk_gen, walk_prefix, ttbr, tcr, &walk)) {
+            hwaddr off = (address >> stride) & indexmask_grainsize & ~7ULL;
+
+            ptw->out_virt = ptw->out_phys = walk->phys + off;
+            ptw->out_host = walk->host + off;
+            ptw->out_rw = walk->rw;
+            ptw->out_be = walk->be;
+            ptw->out_space = ARMSS_NonSecure;
+            tableattrs = walk->attrs;
+            indexmask = indexmask_grainsize;
+            level = 3;
+            walk = NULL;
+            goto table_found;
+        }
+    }
+
  next_level:
     descaddr |= (address >> (stride * (4 - level))) & indexmask;
     descaddr &= ~7ULL;
@@ -2011,6 +2092,22 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
     if (!S1_ptw_translate(env, ptw, descaddr, fi)) {
         goto do_fault;
     }
+    if (walk && level == 3) {
+        /* A probe may have run a device's code; an entry of now is good regardless. */
+        if (ptw->out_host && ptw->out_phys == descaddr &&
+            ptw->out_space == ARMSS_NonSecure &&
+            walk_gen == env_cpu(env)->tlb_walk_gen[extract64(address, 55, 1)]) {
+            hwaddr off = descaddr & indexmask_grainsize;
+
+            *walk = (ARMWalkCacheEntry) {
+                .gen = walk_gen, .prefix = walk_prefix, .ttbr = ttbr, .tcr = tcr,
+                .phys = descaddr - off, .host = (uint8_t *)ptw->out_host - off,
+                .attrs = tableattrs, .rw = ptw->out_rw, .be = ptw->out_be,
+            };
+        }
+        walk = NULL;
+    }
+ table_found:
     descriptor = arm_ldq_ptw(env, ptw, fi);
     if (fi->type != ARMFault_None) {
         goto do_fault;

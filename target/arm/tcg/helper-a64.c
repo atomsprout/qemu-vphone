@@ -747,7 +747,7 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
             env->gxf.gxf_status_el[0] =
                 (env->gxf.gxf_status_el[0] & ~1ULL) | from_guarded;
             vphone_ev(VEV_GXF_ERET_FLUSH);
-            tlb_flush_by_mmuidx(env_cpu(env), ARMMMUIdxBit_E10_0);
+            tlb_flush_perms_by_mmuidx(env_cpu(env), ARMMMUIdxBit_E10_0);
         }
         aarch64_restore_sp(env, new_el);
         helper_rebuild_hflags_a64(env, new_el);
