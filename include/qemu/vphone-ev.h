@@ -23,6 +23,8 @@ enum {
     VEV_ASID_RECENT8, VEV_ASID_KEY_RECENT8, VEV_SPRR_EL0_FLUSH, VEV_SPRR_EL1_FLUSH,
     VEV_GXF_ERET_FLUSH, VEV_TB_FIRST, VEV_TB_SAMEKEY, VEV_TB_VARIANT,
     VEV_TB_XPAGE, VEV_TB_SAMEKEY_XPAGE, VEV_TB_RECYCLE, VEV_TB_RACE, VEV_TB_ONEINSN, VEV_TB_INVAL, VEV_TB_INVAL_DMA, VEV_TB_FLUSH,
+    /* slow-path accesses: the entry was in the victim TLB; was in the TLB all along */
+    VEV_VTLB_HIT, VEV_SLOW_HIT,
     /* TLB fills per (core mmu_idx & 31) * 2 + (address bit 63) */
     VEV_FILLX, VEV_FILLX_END = VEV_FILLX + 64,
     VEV_MAX = VEV_FILLX_END

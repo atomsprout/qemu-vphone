@@ -41,6 +41,7 @@ static const char *const vev_names[VEV_MAX] = {
     [VEV_TB_XPAGE] = "tb_crosspage", [VEV_TB_SAMEKEY_XPAGE] = "tb_again_samekey_crosspage",
     [VEV_TB_RECYCLE] = "tb_recycle", [VEV_TB_RACE] = "tb_race", [VEV_TB_ONEINSN] = "tb_oneinsn", [VEV_TB_INVAL] = "tb_inval",
     [VEV_TB_INVAL_DMA] = "tb_inval_dma_calls", [VEV_TB_FLUSH] = "tb_flush",
+    [VEV_VTLB_HIT] = "vtlb_hit", [VEV_SLOW_HIT] = "slow_hit",
 };
 
 void vphone_ev_register(void)

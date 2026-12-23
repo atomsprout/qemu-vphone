@@ -2124,8 +2124,12 @@ static bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
             maybe_resized = true;
             index = tlb_index(cpu, mmu_idx, addr);
             entry = tlb_entry(cpu, mmu_idx, addr);
+        } else {
+            vphone_ev(VEV_VTLB_HIT);
         }
         tlb_addr = tlb_read_idx(entry, access_type) & ~TLB_INVALID_MASK;
+    } else {
+        vphone_ev(VEV_SLOW_HIT);
     }
 
     full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
