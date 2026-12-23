@@ -1121,6 +1121,51 @@ static bool vphone_ibc_stats_on(void)
     return on;
 }
 
+/*
+ * vphone-linux: a site with many targets (objc_msgSend's final branch, Swift
+ * and C++ virtual calls) misses its one-TB cache often: 13% of an iOS guest's
+ * indirect branches while apps open, 21% in a game. With this, such a miss is
+ * tried against the CPU's jump cache in the generated code before the helper.
+ * The jump cache's entry is only a hint: its TB is entered after the same
+ * checks as the site's own (the live code TLB entry's host address, the keys,
+ * CF_INVALID), so the entry's generation and pc need not be looked at.
+ * The idea is FastQVM's. VPHONE_IBC_JCACHE: 1 (the default) on, 0 off.
+ */
+static bool vphone_ibc_jcache(void)
+{
+    static int on = -1;
+
+    if (unlikely(on < 0)) {
+        const char *e = getenv("VPHONE_IBC_JCACHE");
+        on = !e || !*e || *e != '0';
+    }
+    return on && !vphone_ab("ibc_jc_off");
+}
+
+/* Enter @rtb if it is valid and has this TB's keys, else go to @miss. */
+static void vphone_gen_ibc_enter(DisasContext *s, TCGv_ptr rtb, TCGLabel *miss)
+{
+    TranslationBlock *tb = s->base.tb;
+    TCGv_ptr code = tcg_temp_new_ptr();
+    TCGv_i64 t = tcg_temp_new_i64();
+    TCGv_i32 w = tcg_temp_new_i32();
+
+    /* cflags first: CF_INVALID makes it differ */
+    tcg_gen_ld_i32(w, rtb, offsetof(TranslationBlock, cflags));
+    tcg_gen_brcondi_i32(TCG_COND_NE, w, tb_cflags(tb) & ~CF_INVALID, miss);
+    tcg_gen_ld_i32(w, rtb, offsetof(TranslationBlock, flags));
+    tcg_gen_brcondi_i32(TCG_COND_NE, w, tb->flags, miss);
+    tcg_gen_ld_i64(t, rtb, offsetof(TranslationBlock, cs_base));
+    tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
+    if (vphone_ibc_stats_on()) {
+        tcg_gen_vphone_ibc_hit();
+    }
+    tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
+                    offsetof(CPUState, neg.can_do_io) - sizeof(CPUState));
+    tcg_gen_ld_ptr(code, rtb, offsetof(TranslationBlock, tc.ptr));
+    tcg_gen_goto_ptr(code);
+}
+
 static void vphone_gen_ibc(DisasContext *s)
 {
     TranslationBlock *tb = s->base.tb;
@@ -1129,13 +1174,13 @@ static void vphone_gen_ibc(DisasContext *s)
     intptr_t f = offsetof(CPUNegativeOffsetState, tlb.f[fi]) -
                  sizeof(CPUNegativeOffsetState);
     TCGLabel *miss = gen_new_label();
+    TCGLabel *other = vphone_ibc_jcache() ? gen_new_label() : miss;
     TCGv_ptr rtb = tcg_temp_new_ptr();
     TCGv_ptr table = tcg_temp_new_ptr();
     TCGv_ptr entry = tcg_temp_new_ptr();
-    TCGv_ptr code = tcg_temp_new_ptr();
     TCGv_i64 t = tcg_temp_new_i64();
     TCGv_i64 t2 = tcg_temp_new_i64();
-    TCGv_i32 w = tcg_temp_new_i32();
+    TCGv_i64 host = tcg_temp_new_i64();
 
     tcg_gen_ld_ptr(rtb, tcg_constant_ptr(&tb->vphone_ibr_tb), 0);
     tcg_gen_brcondi_ptr(TCG_COND_EQ, rtb, 0, miss);
@@ -1153,23 +1198,35 @@ static void vphone_gen_ibc(DisasContext *s)
     tcg_gen_brcond_i64(TCG_COND_NE, t2, t, miss);
     /* host = addend + pc: the cached TB's code */
     tcg_gen_ld_i64(t, entry, offsetof(CPUTLBEntry, addend));
-    tcg_gen_add_i64(t, t, cpu_pc);
+    tcg_gen_add_i64(host, t, cpu_pc);
     tcg_gen_ld_i64(t2, rtb, offsetof(TranslationBlock, vphone_host));
-    tcg_gen_brcond_i64(TCG_COND_NE, t, t2, miss);
-    /* cflags first: CF_INVALID makes it differ */
-    tcg_gen_ld_i32(w, rtb, offsetof(TranslationBlock, cflags));
-    tcg_gen_brcondi_i32(TCG_COND_NE, w, cflags, miss);
-    tcg_gen_ld_i32(w, rtb, offsetof(TranslationBlock, flags));
-    tcg_gen_brcondi_i32(TCG_COND_NE, w, tb->flags, miss);
-    tcg_gen_ld_i64(t, rtb, offsetof(TranslationBlock, cs_base));
-    tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
-    if (vphone_ibc_stats_on()) {
-        tcg_gen_vphone_ibc_hit();
+    tcg_gen_brcond_i64(TCG_COND_NE, host, t2, other);
+    vphone_gen_ibc_enter(s, rtb, miss);
+
+    if (other != miss) {
+        int sh = TARGET_PAGE_BITS - TB_JMP_PAGE_BITS;
+        TCGv_i64 h = tcg_temp_new_i64();
+        TCGv_i64 p = tcg_temp_new_i64();
+        TCGv_ptr e = tcg_temp_new_ptr();
+        TCGv_ptr hint = tcg_temp_new_ptr();
+
+        gen_set_label(other);
+        /* tb_jmp_cache_hash_func(pc) */
+        tcg_gen_shri_i64(p, cpu_pc, sh);
+        tcg_gen_xor_i64(p, p, cpu_pc);
+        tcg_gen_shri_i64(p, p, sh);
+        tcg_gen_andi_i64(p, p, TB_JMP_PAGE_MASK);
+        vphone_gen_jc_slot(h, cpu_pc);
+        tcg_gen_or_i64(h, h, p);
+        tcg_gen_muli_i64(h, h, sizeof(((CPUJumpCache *)0)->array[0]));
+        tcg_gen_trunc_i64_ptr(e, h);
+        tcg_gen_add_ptr(e, e, vphone_gen_jc());
+        tcg_gen_ld_ptr(hint, e, offsetof(CPUJumpCache, array[0].tb));
+        tcg_gen_brcondi_ptr(TCG_COND_EQ, hint, 0, miss);
+        tcg_gen_ld_i64(p, hint, offsetof(TranslationBlock, vphone_host));
+        tcg_gen_brcond_i64(TCG_COND_NE, host, p, miss);
+        vphone_gen_ibc_enter(s, hint, miss);
     }
-    tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
-                    offsetof(CPUState, neg.can_do_io) - sizeof(CPUState));
-    tcg_gen_ld_ptr(code, rtb, offsetof(TranslationBlock, tc.ptr));
-    tcg_gen_goto_ptr(code);
 
     gen_set_label(miss);
     tcg_gen_vphone_ibc_miss(&tb->vphone_ibr_tb, tb->cs_base, tb->flags, cflags);
