@@ -96,6 +96,18 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
         }
     }
 
+    /*
+     * vphone-linux: Intel guarantees, from the P6 family on, that unaligned
+     * 16, 32 and 64-bit accesses to cached memory that fit within a cache
+     * line are atomic (SDM volume 3, "Guaranteed Atomic Operations"). AMD's
+     * manuals promise it within an aligned quadword only.
+     */
+    if (max >= 1) {
+        __cpuid(0, a, b, c, d);
+        info |= (c == signature_INTEL_ecx && (info & CPUINFO_AVX1) ?
+                 CPUINFO_ATOMIC_UNALIGNED : 0);
+    }
+
     max = __get_cpuid_max(0x8000000, 0);
     if (max >= 1) {
         __cpuid(0x80000001, a, b, c, d);

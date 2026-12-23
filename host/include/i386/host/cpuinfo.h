@@ -32,6 +32,8 @@
 #define CPUINFO_SHA             (1u << 21)
 #define CPUINFO_FMA             (1u << 23)
 #define CPUINFO_F16C            (1u << 24)
+/* unaligned loads and stores of up to 8 bytes within a cache line are atomic */
+#define CPUINFO_ATOMIC_UNALIGNED (1u << 25)
 
 /* Initialized with a constructor. */
 extern unsigned cpuinfo;

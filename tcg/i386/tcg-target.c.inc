@@ -286,6 +286,7 @@ static bool tcg_target_const_match(int64_t val, int ct,
 #define OPC_BSWAP	(0xc8 | P_EXT)
 #define OPC_CALL_Jz	(0xe8)
 #define OPC_CMOVCC      (0x40 | P_EXT)  /* ... plus condition code */
+#define OPC_CMPXCHG_EvGv (0xb1 | P_EXT)
 #define OPC_CMP_GvEv	(OPC_ARITH_GvEv | (ARITH_CMP << 3))
 #define OPC_DEC_r32	(0x48)
 #define OPC_IMUL_GvEv	(0xaf | P_EXT)
@@ -490,6 +491,7 @@ static bool tcg_target_const_match(int64_t val, int ct,
 #define OPC_VPTESTNMD   (0x27 | P_EXT38 | P_SIMDF3 | P_EVEX)
 #define OPC_VPTESTNMQ   (0x27 | P_EXT38 | P_SIMDF3 | P_VEXW | P_EVEX)
 #define OPC_VZEROUPPER  (0x77 | P_EXT)
+#define OPC_XADD_EvGv   (0xc1 | P_EXT)
 #define OPC_XCHG_ax_r32	(0x90)
 #define OPC_XCHG_EvGv   (0x87)
 
@@ -2300,6 +2302,29 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
 #define MIN_TLB_MASK_TABLE_OFS  INT_MIN
 
 /*
+ * vphone-linux: a guest core with LSE2 wants any access of up to 8 bytes
+ * within 16 aligned bytes to be atomic (MO_ATOM_WITHIN16). Without a host
+ * guarantee for it every unaligned access takes the slow path: 1.5 to 2.1
+ * million a second on an iOS guest. A host whose unaligned accesses are
+ * atomic within a cache line needs no alignment check: 16 aligned bytes never
+ * span two lines. VPHONE_FAST_UNALIGNED: 0 off, 1 on whatever the host;
+ * unset, on where cpuinfo knows the guarantee.
+ */
+static MemOp vphone_host_atom(MemOp opc)
+{
+    static int on = -1;
+
+    if (unlikely(on < 0)) {
+        const char *e = getenv("VPHONE_FAST_UNALIGNED");
+
+        on = e && *e ? *e != '0' : !!(cpuinfo & CPUINFO_ATOMIC_UNALIGNED);
+    }
+    return on && (opc & MO_ATOM_MASK) == MO_ATOM_WITHIN16 &&
+           (opc & MO_SIZE) <= MO_64 && !vphone_ab("unal_off") ?
+           MO_ATOM_WITHIN16 : MO_ATOM_IFALIGN;
+}
+
+/*
  * Perform the TLB load and compare.
  * Return a TCGLabelQemuLdst structure if the slow path
  * is required and fill in @h with the host address for the fast path.
@@ -2317,7 +2342,8 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
     h->seg = 0;
 
     h->base = addr;
-    h->aa = atom_and_align_for_opc(s, opc, MO_ATOM_IFALIGN, s_bits == MO_128);
+    h->aa = atom_and_align_for_opc(s, opc, vphone_host_atom(opc),
+                                   s_bits == MO_128);
     a_mask = (1 << h->aa.align) - 1;
 
     int cmp_ofs = is_ld ? offsetof(CPUTLBEntry, addr_read)
@@ -2384,6 +2410,153 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
 
     return ldst;
 }
+
+#if TCG_TARGET_REG_BITS == 64 && defined(CONFIG_ATOMIC64) && \
+    !defined(CONFIG_PLUGIN)
+#define TCG_TARGET_HAS_inline_atomic 1
+
+/*
+ * vphone-linux: an atomic memory helper's work done in the generated code when
+ * the address has a plain read and write TLB entry (after FastQVM). The
+ * register allocator has set up the helper's call; R10, R11 and RAX are
+ * scratch in both x64 ABIs, and the arguments stay intact until both TLB
+ * comparisons have passed. Anything else (a miss, a page watched for code,
+ * MMIO, a missing permission, an unaligned address) goes to the helper's call,
+ * which follows. Returns the label to place after that call, or NULL when this
+ * call is not one of these helpers. A locked instruction is a full barrier, as
+ * the helper's is. VPHONE_INLINE_ATOMICS: 1 (the default) on, 0 off.
+ */
+static TCGLabel *tcg_out_inline_atomic(TCGContext *s, TCGOp *op)
+{
+    static int on = -1;
+    const TCGReg addr = tcg_target_call_iarg_regs[1];
+    const TCGReg val = tcg_target_call_iarg_regs[2];
+    const TCGReg entry = TCG_REG_R10;
+    const TCGReg tag = TCG_REG_R11;
+    void *func = tcg_call_func(op);
+    TCGLabel *slow, *done, *retry = NULL;
+    TCGTemp *oi;
+    TCGType type;
+    TCGReg src;
+    MemOp mop, size;
+    unsigned align;
+    int opc = 0, logic = -1, rexw, ofs;
+
+    if (unlikely(on < 0)) {
+        const char *e = getenv("VPHONE_INLINE_ATOMICS");
+
+        on = !e || !*e || *e != '0';
+    }
+    if (!on || s->addr_type != TCG_TYPE_I64 ||
+        (s->gen_tb->cflags & (CF_PARALLEL | CF_MEMI_ONLY)) != CF_PARALLEL ||
+        TCGOP_CALLO(op) != 1 ||
+        (TCGOP_CALLI(op) != 4 && TCGOP_CALLI(op) != 5)) {
+        return NULL;
+    }
+#define IS_ATOMIC(name) (func == HELPER(atomic_##name##b) || \
+                         func == HELPER(atomic_##name##w_le) || \
+                         func == HELPER(atomic_##name##l_le) || \
+                         func == HELPER(atomic_##name##q_le))
+    if (IS_ATOMIC(cmpxchg)) {
+        opc = OPC_CMPXCHG_EvGv;
+    } else if (IS_ATOMIC(fetch_add)) {
+        opc = OPC_XADD_EvGv;
+    } else if (IS_ATOMIC(xchg)) {
+        opc = OPC_XCHG_EvGv;
+    } else if (IS_ATOMIC(fetch_and)) {
+        logic = ARITH_AND;
+    } else if (IS_ATOMIC(fetch_or)) {
+        logic = ARITH_OR;
+    } else if (IS_ATOMIC(fetch_xor)) {
+        logic = ARITH_XOR;
+    } else {
+        return NULL;
+    }
+#undef IS_ATOMIC
+    if (vphone_ab("atomic_off")) {
+        return NULL;
+    }
+
+    oi = arg_temp(op->args[TCGOP_CALLO(op) + TCGOP_CALLI(op) - 1]);
+    if (oi->kind != TEMP_CONST) {
+        return NULL;
+    }
+    type = arg_temp(op->args[0])->type;
+    mop = get_memop(oi->val);
+    size = mop & MO_SIZE;
+    if ((mop & (MO_BSWAP | MO_SIGN)) ||
+        (type == TCG_TYPE_I64 ? size != MO_64 : size > MO_32)) {
+        return NULL;
+    }
+    rexw = size == MO_64 ? P_REXW : 0;
+    ofs = tlb_mask_table_ofs(s, get_mmuidx(oi->val));
+    slow = gen_new_label();
+    done = gen_new_label();
+
+    /* entry = table + ((addr >> (page_bits - entry_bits)) & mask) */
+    tcg_out_mov(s, TCG_TYPE_I64, entry, addr);
+    tcg_out_shifti(s, SHIFT_SHR + P_REXW, entry,
+                   TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
+    tcg_out_modrm_offset(s, OPC_AND_GvEv + P_REXW, entry, TCG_AREG0,
+                         ofs + offsetof(CPUTLBDescFast, mask));
+    tcg_out_modrm_offset(s, OPC_ADD_GvEv + P_REXW, entry, TCG_AREG0,
+                         ofs + offsetof(CPUTLBDescFast, table));
+    /* naturally aligned, and both comparators the bare page */
+    align = MAX(memop_alignment_bits(mop), size);
+    tcg_out_mov(s, TCG_TYPE_I64, tag, addr);
+    tgen_arithi(s, ARITH_AND + P_REXW, tag,
+                (int)(TARGET_PAGE_MASK | ((1 << align) - 1)), 0);
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv + P_REXW, tag, entry,
+                         offsetof(CPUTLBEntry, addr_write));
+    tcg_out_jxx(s, JCC_JNE, slow, true);
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv + P_REXW, tag, entry,
+                         offsetof(CPUTLBEntry, addr_read));
+    tcg_out_jxx(s, JCC_JNE, slow, true);
+    tcg_out_ld(s, TCG_TYPE_PTR, entry, entry, offsetof(CPUTLBEntry, addend));
+
+    if (opc) {
+        tcg_out_mov(s, type, TCG_REG_RAX, val);
+        src = opc == OPC_CMPXCHG_EvGv ? tcg_target_call_iarg_regs[3]
+                                      : TCG_REG_RAX;
+    } else {
+        /* a failed CMPXCHG leaves the next expected value in RAX */
+        tcg_out_modrm_sib_offset(s, size == MO_8 ? OPC_MOVZBL :
+                                 size == MO_16 ? OPC_MOVZWL :
+                                 OPC_MOVL_GvEv + rexw,
+                                 TCG_REG_RAX, addr, entry, 0, 0);
+        retry = gen_new_label();
+        tcg_out_label(s, retry);
+        tcg_out_mov(s, type, tag, TCG_REG_RAX);
+        tgen_arithr(s, logic + rexw, tag, val);
+        opc = OPC_CMPXCHG_EvGv;
+        src = tag;
+    }
+    if (opc != OPC_XCHG_EvGv) {
+        tcg_out8(s, 0xf0); /* LOCK; XCHG with memory is locked by itself */
+    }
+    if (size == MO_8) {
+        /* the byte form is one opcode lower */
+        opc = (opc - 1) | P_REXB_R;
+    } else if (size == MO_16) {
+        opc |= P_DATA16;
+    } else {
+        opc |= rexw;
+    }
+    tcg_out_modrm_sib_offset(s, opc, src, addr, entry, 0, 0);
+    if (retry) {
+        tcg_out_jxx(s, JCC_JNE, retry, true);
+    }
+    /* the helper returns the old value zero extended to 32 bits */
+    if (size == MO_8) {
+        tcg_out_ext8u(s, TCG_REG_RAX, TCG_REG_RAX);
+    } else if (size == MO_16) {
+        tcg_out_ext16u(s, TCG_REG_RAX, TCG_REG_RAX);
+    }
+    tcg_out_jxx(s, JCC_JMP, done, true);
+    tcg_out_label(s, slow);
+    return done;
+}
+#endif
 
 static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
                                    HostAddress h, TCGType type, MemOp memop)

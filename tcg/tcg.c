@@ -58,6 +58,8 @@
 #include "tcg-internal.h"
 #include "tcg/perf.h"
 #include "tcg-has.h"
+#include "qemu/vphone-ab.h"
+#include "exec/helper-proto-common.h"
 
 /* Forward declarations for functions declared in tcg-target.c.inc and
    used here. */
@@ -6383,7 +6385,18 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
         load_arg_ref(s, 0, ts->mem_base->reg, ts->mem_offset, &allocated_regs);
     }
 
+#ifdef TCG_TARGET_HAS_inline_atomic
+    {
+        TCGLabel *done = tcg_out_inline_atomic(s, op);
+
+        tcg_out_call(s, tcg_call_func(op), info);
+        if (done) {
+            tcg_out_label(s, done);
+        }
+    }
+#else
     tcg_out_call(s, tcg_call_func(op), info);
+#endif
 
     /* Assign output registers and emit moves if needed.  */
     switch (info->out_kind) {
