@@ -88,6 +88,7 @@ virtio_mmio_queue_write(uint64_t value, int max_size) "mmio_queue write 0x%" PRI
 virtio_mmio_setting_irq(int level) "virtio_mmio setting IRQ %d"
 
 # virtio-pci.c
+virtio_pci_apple_used_ring(const char *name, int queue, uint64_t avail, uint64_t used, uint64_t read) "%s queue %d: avail ring 0x%" PRIx64 ", used ring given as 0x%" PRIx64 ", read by the guest at 0x%" PRIx64
 virtio_pci_notify(uint16_t vector) "virtio_pci_notify vec 0x%x"
 virtio_pci_notify_write(uint64_t addr, uint64_t val, unsigned int size) "0x%" PRIx64" = 0x%" PRIx64 " (%d)"
 virtio_pci_notify_write_pio(uint64_t addr, uint64_t val, unsigned int size) "0x%" PRIx64" = 0x%" PRIx64 " (%d)"

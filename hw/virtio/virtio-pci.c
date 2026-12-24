@@ -40,6 +40,7 @@
 #include "hw/virtio/virtio-bus.h"
 #include "qapi/visitor.h"
 #include "system/replay.h"
+#include "qemu/units.h"
 #include "trace.h"
 
 #define VIRTIO_PCI_REGION_SIZE(dev)     VIRTIO_PCI_CONFIG_OFF(msix_present(dev))
@@ -1579,12 +1580,32 @@ static uint64_t virtio_pci_common_read(void *opaque, hwaddr addr,
     return val;
 }
 
+/*
+ * iOS's AppleVirtIOQueue reads the used ring at the first 4 KiB boundary after the avail ring, but
+ * tells the device the first one after the avail ring's two-byte flags: it leaves out the ring's
+ * length. The rings lie wherever its allocator puts them, so mostly both are the same address. When
+ * the avail ring crosses a boundary, the device would write the used ring into the avail ring, and
+ * the guest would wait for ever for a completion. Such an overlap is never valid: take the address
+ * the guest reads.
+ */
+static hwaddr virtio_pci_apple_used_ring(VirtIODevice *vdev, int n, hwaddr avail, hwaddr used)
+{
+    hwaddr avail_end = avail + 6 + 2 * (hwaddr)virtio_queue_get_num(vdev, n);
+
+    if (used != ROUND_UP(avail + 2, 4 * KiB) || used >= avail_end) {
+        return used;
+    }
+    trace_virtio_pci_apple_used_ring(vdev->name, n, avail, used, ROUND_UP(avail_end, 4 * KiB));
+    return ROUND_UP(avail_end, 4 * KiB);
+}
+
 static void virtio_pci_common_write(void *opaque, hwaddr addr,
                                     uint64_t val, unsigned size)
 {
     VirtIOPCIProxy *proxy = opaque;
     VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
     uint16_t vector;
+    hwaddr avail, used;
 
     if (vdev == NULL) {
         return;
@@ -1662,13 +1683,15 @@ static void virtio_pci_common_write(void *opaque, hwaddr addr,
         if (val == 1) {
             virtio_queue_set_num(vdev, vdev->queue_sel,
                                  proxy->vqs[vdev->queue_sel].num);
+            avail = ((uint64_t)proxy->vqs[vdev->queue_sel].avail[1]) << 32 |
+                    proxy->vqs[vdev->queue_sel].avail[0];
+            used = ((uint64_t)proxy->vqs[vdev->queue_sel].used[1]) << 32 |
+                   proxy->vqs[vdev->queue_sel].used[0];
             virtio_queue_set_rings(vdev, vdev->queue_sel,
                        ((uint64_t)proxy->vqs[vdev->queue_sel].desc[1]) << 32 |
                        proxy->vqs[vdev->queue_sel].desc[0],
-                       ((uint64_t)proxy->vqs[vdev->queue_sel].avail[1]) << 32 |
-                       proxy->vqs[vdev->queue_sel].avail[0],
-                       ((uint64_t)proxy->vqs[vdev->queue_sel].used[1]) << 32 |
-                       proxy->vqs[vdev->queue_sel].used[0]);
+                       avail,
+                       virtio_pci_apple_used_ring(vdev, vdev->queue_sel, avail, used));
             proxy->vqs[vdev->queue_sel].enabled = 1;
             proxy->vqs[vdev->queue_sel].reset = 0;
             virtio_queue_enable(vdev, vdev->queue_sel);
