@@ -27,6 +27,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(VSockUser, VIRTIO_VSOCK_USER)
 #define VSOCK_PENDING_MAX (4 * VSOCK_WINDOW)
 #define VSOCK_FIRST_PORT (1024 * 1024)
 #define VSOCK_TIMEOUT_MS 10000
+/*
+ * A REQUEST that reaches an iOS socket between its bind() and listen() makes the kernel drop that
+ * socket (vsock_put_message in XNU's bsd/kern/vsock_domain.c). listen() still succeeds, and every
+ * connection to the port is refused until the program starts again: vphoned out of reach for the
+ * whole run. So a REQUEST waits until the port has been seen bound this long ago, which leaves time
+ * for the listen(): milliseconds as a rule, but over 100 at some starts. A CREDIT_UPDATE tells:
+ * it changes nothing on a bound socket and gets no answer there, and is answered with RST where
+ * there is none. A second one, to a port that nobody binds, is always answered, and in order: its
+ * RST coming first means a bound port.
+ */
+#define VSOCK_SETTLE_MS 3000
+#define VSOCK_UNBOUND_PORT 0xfffffff0u
 
 G_STATIC_ASSERT(sizeof(struct virtio_vsock_hdr) == 44);
 
@@ -39,6 +51,8 @@ typedef struct VSockPacket {
 
 typedef enum VSockState {
     VSOCK_COMMAND,
+    VSOCK_PROBING,
+    VSOCK_SETTLING,
     VSOCK_CONNECTING,
     VSOCK_CONNECTED,
     VSOCK_DRAINING,
@@ -75,10 +89,13 @@ struct VSockUser {
     uint16_t host_port;
     char *host_addr;
     bool debug;
+    uint32_t settle_ms;
     uint32_t next_port;
     size_t pending_bytes;
     QIONetListener *listener;
     VirtQueue *rx;
+    /* Guest ports seen bound and not unbound since: the time, in ms, when they were first. */
+    GHashTable *open_ports;
     QTAILQ_HEAD(, VSockConnection) connections;
     QTAILQ_HEAD(, VSockPacket) packets;
 };
@@ -99,8 +116,9 @@ static void vsock_debug(VSockUser *s, const char *direction,
                         const struct virtio_vsock_hdr *h)
 {
     if (s->debug && le16_to_cpu(h->op) != VIRTIO_VSOCK_OP_RW) {
-        fprintf(stderr, "vsock %s %" PRIu64 ":%u -> %" PRIu64
-                ":%u op=%u flags=%u alloc=%u fwd=%u\n", direction,
+        fprintf(stderr, "vsock %" PRId64 " %s %" PRIu64 ":%u -> %" PRIu64
+                ":%u op=%u flags=%u alloc=%u fwd=%u\n",
+                qemu_clock_get_ms(QEMU_CLOCK_REALTIME), direction,
                 le64_to_cpu(h->src_cid), le32_to_cpu(h->src_port),
                 le64_to_cpu(h->dst_cid), le32_to_cpu(h->dst_port),
                 le16_to_cpu(h->op), le32_to_cpu(h->flags),
@@ -178,11 +196,47 @@ static void vsock_tcp_close(VSockConnection *c)
     vsock_free(c);
 }
 
+static void vsock_request(VSockConnection *c)
+{
+    c->state = VSOCK_CONNECTING;
+    timer_mod(c->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+              VSOCK_TIMEOUT_MS);
+    vsock_send(c, VIRTIO_VSOCK_OP_REQUEST, 0, NULL, 0);
+}
+
+/* The time to wait before a REQUEST to a port seen bound, 0 for none; -1 when it was not seen. */
+static int64_t vsock_settling(VSockConnection *c)
+{
+    gpointer since = g_hash_table_lookup(c->dev->open_ports,
+                                         GUINT_TO_POINTER(c->guest_port));
+
+    if (!since) {
+        return -1;
+    }
+    return MAX(0, (int64_t)(intptr_t)since + c->dev->settle_ms -
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
+}
+
+static void vsock_probe(VSockConnection *c)
+{
+    c->state = VSOCK_PROBING;
+    timer_mod(c->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+              VSOCK_TIMEOUT_MS);
+    vsock_send(c, VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0, NULL, 0);
+    vsock_packet(c->dev, c->dev->guest_cid, c->host_port, VSOCK_UNBOUND_PORT,
+                 VIRTIO_VSOCK_TYPE_STREAM, VIRTIO_VSOCK_OP_CREDIT_UPDATE,
+                 0, 0, NULL, 0);
+}
+
 static void vsock_timeout(void *opaque)
 {
     VSockConnection *c = opaque;
     BQL_LOCK_GUARD();
 
+    if (c->state == VSOCK_SETTLING) {
+        vsock_request(c);
+        return;
+    }
     /* Also bounds idle CONNECT lines. */
     vsock_tcp_close(c);
 }
@@ -335,10 +389,11 @@ static bool vsock_command(VSockConnection *c)
                 }
             }
             c->guest_port = port;
-            c->state = VSOCK_CONNECTING;
-            timer_mod(c->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
-                      VSOCK_TIMEOUT_MS);
-            vsock_send(c, VIRTIO_VSOCK_OP_REQUEST, 0, NULL, 0);
+            if (vsock_settling(c) == 0) {
+                vsock_request(c);
+            } else {
+                vsock_probe(c);
+            }
             return true;
         }
         c->command[c->command_len++] = ch;
@@ -492,6 +547,18 @@ static void vsock_receive(VSockUser *s, VirtQueueElement *elem)
         return;
     }
     c = vsock_find(s, le32_to_cpu(h.dst_port));
+    if (c && op == VIRTIO_VSOCK_OP_RST && c->state == VSOCK_PROBING &&
+        le32_to_cpu(h.src_port) == VSOCK_UNBOUND_PORT) {
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+        if (vsock_settling(c) < 0) {
+            g_hash_table_insert(s->open_ports, GUINT_TO_POINTER(c->guest_port),
+                                (gpointer)(intptr_t)now);
+        }
+        c->state = VSOCK_SETTLING;
+        timer_mod(c->timer, now + vsock_settling(c));
+        return;
+    }
     if (!c || c->guest_port != le32_to_cpu(h.src_port) ||
         c->state == VSOCK_COMMAND || c->state == VSOCK_DRAINING ||
         le16_to_cpu(h.type) != VIRTIO_VSOCK_TYPE_STREAM) {
@@ -541,6 +608,10 @@ static void vsock_receive(VSockUser *s, VirtQueueElement *elem)
         vsock_send(c, VIRTIO_VSOCK_OP_RST, 0, NULL, 0);
         /* fall through */
     case VIRTIO_VSOCK_OP_RST:
+        if (c->state != VSOCK_CONNECTED) {
+            g_hash_table_remove(s->open_ports,
+                                GUINT_TO_POINTER(c->guest_port));
+        }
         c->state = VSOCK_DRAINING;
         timer_del(c->timer);
         break;
@@ -595,6 +666,7 @@ static void vsock_reset(VirtIODevice *vdev)
         g_free(p);
     }
     s->pending_bytes = 0;
+    g_hash_table_remove_all(s->open_ports);
 }
 
 static void vsock_get_config(VirtIODevice *vdev, uint8_t *config)
@@ -653,6 +725,9 @@ static void vsock_realize(DeviceState *dev, Error **errp)
         }
         qio_net_listener_set_client_func(s->listener, vsock_accept, s, NULL);
     }
+    s->open_ports = g_hash_table_new(NULL, NULL);
+    s->settle_ms = g_getenv("VPHONE_VSOCK_SETTLE_MS") ?
+                   atoi(g_getenv("VPHONE_VSOCK_SETTLE_MS")) : VSOCK_SETTLE_MS;
     s->debug = g_strcmp0(g_getenv("VPHONE_VSOCK_DEBUG"), "1") == 0;
     virtio_init(vdev, VIRTIO_ID_VSOCK, sizeof(struct virtio_vsock_config));
     s->rx = virtio_add_queue(vdev, 256, vsock_rx);
@@ -671,6 +746,7 @@ static void vsock_unrealize(DeviceState *dev)
         s->listener = NULL;
     }
     vsock_reset(vdev);
+    g_clear_pointer(&s->open_ports, g_hash_table_unref);
     for (unsigned int i = 0; i < 3; i++) {
         virtio_del_queue(vdev, i);
     }
