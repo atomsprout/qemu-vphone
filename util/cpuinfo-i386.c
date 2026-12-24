@@ -115,6 +115,11 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
     }
 #endif
 
+    /* vphone: generate code as for a processor without AVX (Westmere and older), for tests. */
+    if (getenv("VPHONE_TEST_NO_AVX")) {
+        info &= CPUINFO_SSE2 | CPUINFO_SSE41 | CPUINFO_POPCNT | CPUINFO_PCLMUL | CPUINFO_AES;
+    }
+
     info |= CPUINFO_ALWAYS;
     cpuinfo = info;
     return info;

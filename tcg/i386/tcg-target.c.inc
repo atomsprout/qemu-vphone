@@ -704,6 +704,15 @@ static void tcg_out_vex_opc(TCGContext *s, int opc, int r, int v,
 {
     int tmp;
 
+    /*
+     * Say so here rather than end with an illegal instruction later. ANDN and SHLX and their
+     * like are VEX instructions of BMI.
+     */
+    if (unlikely(!(have_avx1 || have_bmi1 || have_bmi2))) {
+        fprintf(stderr, "tcg: opcode 0x%x needs AVX, which this processor lacks\n", opc);
+        abort();
+    }
+
     if (opc & P_GS) {
         tcg_out8(s, 0x65);
     }
@@ -4980,6 +4989,14 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
 
 int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
 {
+    /*
+     * Every vector is made with VEX instructions. The gvec expanders look at TCG_TARGET_HAS_v*
+     * first; a front end that asks here directly must get the same answer.
+     */
+    if (type == TCG_TYPE_V256 ? !have_avx2 : !have_avx1) {
+        return 0;
+    }
+
     switch (opc) {
     case INDEX_op_add_vec:
     case INDEX_op_sub_vec:
