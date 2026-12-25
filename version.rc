@@ -28,3 +28,5 @@ FILESUBTYPE VFT2_UNKNOWN
 }
 
 IDI_ICON1 ICON "pc-bios/qemu-nsis.ico"
+/* RT_MANIFEST: file names as UTF-8, so that a folder with any letters in its name opens. */
+1 24 "pc-bios/qemu-utf8.manifest"
